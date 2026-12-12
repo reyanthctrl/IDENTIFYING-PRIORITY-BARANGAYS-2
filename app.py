@@ -574,15 +574,23 @@ with tabs[1]:
 
     st.markdown("### Indicator Distribution by Priority Level")
     dist_var = st.selectbox("Indicator:", list(num_labels), format_func=num_labels.get, key="dist_var")
+    chart_type = st.radio("Chart type:", ["Box", "Line"], horizontal=True, key="dist_type")
     groups = [df.loc[df["Priority_Level"] == p, dist_var].dropna() for p in PRIORITY_ORDER]
     fig, ax = plt.subplots(figsize=(8, 3.8))
-    bp = ax.boxplot(groups, tick_labels=PRIORITY_ORDER, patch_artist=True, showfliers=True)
-    for patch, p in zip(bp["boxes"], PRIORITY_ORDER):
-        patch.set_facecolor(PALETTE[p])
-        patch.set_alpha(0.6)
-    for med in bp["medians"]:
-        med.set_color("black")
-    ax.set_ylabel(num_labels[dist_var])
+    if chart_type == "Box":
+        # outlier circles hidden so only the box and whiskers are drawn
+        bp = ax.boxplot(groups, tick_labels=PRIORITY_ORDER, patch_artist=True, showfliers=False)
+        for patch, p in zip(bp["boxes"], PRIORITY_ORDER):
+            patch.set_facecolor(PALETTE[p])
+            patch.set_alpha(0.6)
+        for med in bp["medians"]:
+            med.set_color("black")
+    else:
+        means = [g.mean() for g in groups]
+        ax.plot(PRIORITY_ORDER, means, color="#1e40af", marker="o", linewidth=2)
+        for x, m in zip(PRIORITY_ORDER, means):
+            ax.annotate(f"{m:.1f}", (x, m), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=9)
+    ax.set_ylabel(num_labels[dist_var] + (" (average)" if chart_type == "Line" else ""))
     clean_axes(ax)
     plt.tight_layout()
     show(fig)
