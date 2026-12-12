@@ -1,0 +1,848 @@
+import os
+import re
+import io
+import unicodedata
+from functools import partial
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import streamlit as st
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.naive_bayes import GaussianNB
+from sklearn.svm import SVC
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.feature_selection import SelectKBest, mutual_info_classif
+from sklearn.model_selection import (
+    train_test_split, StratifiedKFold, cross_val_score, cross_val_predict,
+)
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score, f1_score, confusion_matrix,
+)
+
+# ----------------------------------------------------------------------------
+# Page setup
+# ----------------------------------------------------------------------------
+st.set_page_config(page_title="Barangay Priority Dashboard", layout="wide")
+
+st.markdown("""
+<style>
+.stTabs [data-baseweb="tab-list"] { gap: 8px; flex-wrap: wrap; }
+.stTabs [data-baseweb="tab"] {
+    border: 1px solid #cbd5e1; border-radius: 4px; padding: 8px 16px;
+    background: #f8fafc; color: #1e293b; font-weight: 500;
+}
+.stTabs [aria-selected="true"] {
+    background: #1e40af !important; color: #ffffff !important; border-color: #1e40af !important;
+}
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] { display: none; }
+h1, h2, h3 { color: #1e3a8a; }
+.dashboard-subtitle { font-size: 1.1rem; color: #475569; margin-bottom: 2rem; }
+</style>
+""", unsafe_allow_html=True)
+
+st.title("Barangay Priority Dashboard")
+st.markdown(
+    '<div class="dashboard-subtitle">Classification-Based Techniques for Identifying Priority '
+    'Barangays for Community Development &mdash; Agusan del Sur</div>',
+    unsafe_allow_html=True,
+)
+
+# ----------------------------------------------------------------------------
+# Constants
+# ----------------------------------------------------------------------------
+DEFAULT_FILE = "Dataset_Final.xlsx"  # put the dataset next to app.py to load it automatically
+
+# The workbook has two side-by-side tables separated by an empty column:
+#   columns A-Q  : one row per barangay
+#   columns S-AF : one row per road (municipality level, no barangay link)
+BRGY_COLS = [
+    "Region", "Province", "City", "Barangay", "PSGC_Code", "Latitude", "Longitude",
+    "Households", "Population", "Poverty_Count", "Unemployment_Count",
+    "Water_Access", "Internet_Access", "Health_Need", "School_Need", "Hazard", "Priority_Level",
+]
+ROAD_COLS = [
+    "Municipality", "Road_Name", "Year", "Total_km", "Fair", "Good", "Poor", "Bad",
+    "Concrete", "Gravel", "Earth", "Paved", "Unpaved", "Road_Priority",
+]
+
+# Hazard -> level, taken from the legend in the dataset (row under the headers)
+HAZARD_KEYWORDS = {
+    "High": ["earthquake", "ground rupture", "liquefaction", "volcanic", "lahar", "landslide",
+             "flood", "typhoon", "tropical storm", "storm surge", "epidemic"],
+    "Medium": ["aftershock", "tropical depression", "shear line", "itcz", "heavy rain",
+               "strong wind", "drought", "el nino", "el niño", "la nina", "la niña", "forest fire"],
+    "Low": ["easterlies", "lightning", "tornado", "sinkhole", "structural fire", "red tide",
+            "habagat", "amihan", "monsoon"],
+}
+LEVEL_NUM = {"Low": 0, "Medium": 1, "High": 2}
+
+PRIORITY_ORDER = ["High Priority", "Medium Priority", "Low Priority"]
+PRIORITY_CODE = {"Low Priority": 0, "Medium Priority": 1, "High Priority": 2}
+CODE_PRIORITY = {v: k for k, v in PRIORITY_CODE.items()}
+PALETTE = {"High Priority": "#b91c1c", "Medium Priority": "#f59e0b", "Low Priority": "#16a34a"}
+
+# Need levels follow the rubric printed in the dataset
+def need_poverty(n):      return "High" if n >= 300 else ("Medium" if n >= 101 else "Low")
+def need_unemployment(n): return "High" if n >= 100 else ("Medium" if n >= 51 else "Low")
+def need_water(p):        return "High" if p < 73 else ("Medium" if p < 78 else "Low")
+def need_internet(p):     return "High" if p < 20 else ("Medium" if p < 30 else "Low")
+
+NEED_COLS = {
+    "Poverty": "Poverty_Need", "Unemployment": "Unemployment_Need", "Water": "Water_Need",
+    "Internet": "Internet_Need", "Health": "Health_Need", "School": "School_Need",
+    "Hazard": "Hazard_Level",
+}
+
+GAP_ACTIONS = {
+    "Poverty": "Targeted livelihood, cash-for-work and social protection programs.",
+    "Unemployment": "Skills training, job facilitation and local employment programs.",
+    "Water": "New or expanded potable water supply facilities.",
+    "Internet": "Expanded connectivity and community digital infrastructure.",
+    "Health": "Build or upgrade health stations and add health personnel.",
+    "School": "More classrooms, school facilities and safer access routes for students.",
+    "Hazard": "Disaster risk reduction, early warning, evacuation sites and resilient infrastructure.",
+}
+
+BASE_FEATURES = [
+    "Households", "Population", "Poverty_Count", "Unemployment_Count",
+    "Water_Access", "Internet_Access", "Health_Need", "School_Need", "Hazard_Level",
+]
+ROAD_FEATURES = ["Road_Poor_Bad_Pct", "Road_Unpaved_Pct"]
+
+FRIENDLY = {
+    "Households": "Households", "Population": "Population",
+    "Poverty_Count": "Poor residents", "Unemployment_Count": "Unemployed residents",
+    "Water_Access": "Water access (%)", "Internet_Access": "Internet access (%)",
+    "Health_Need": "Health facility need", "School_Need": "School access need",
+    "Hazard_Level": "Hazard level",
+    "Road_Poor_Bad_Pct": "Municipal roads poor/bad (%)", "Road_Unpaved_Pct": "Municipal roads unpaved (%)",
+}
+
+
+# ----------------------------------------------------------------------------
+# Loading and cleaning
+# ----------------------------------------------------------------------------
+def strip_invisible(value):
+    if not isinstance(value, str):
+        return value
+    value = "".join(ch for ch in value if unicodedata.category(ch) != "Cf")
+    value = re.sub(r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF]", "", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def hazard_level(text):
+    if not isinstance(text, str):
+        return np.nan
+    t = text.lower()
+    found = [lvl for lvl, kws in HAZARD_KEYWORDS.items() if any(k in t for k in kws)]
+    if not found:
+        return np.nan
+    return max(found, key=lambda l: LEVEL_NUM[l])  # worst level wins if several hazards are listed
+
+
+def first_word_level(v):
+    if not isinstance(v, str):
+        return np.nan
+    v = v.strip().lower()
+    for lvl in ("high", "medium", "low"):
+        if v.startswith(lvl):
+            return lvl.title()
+    if v.startswith("mid") or v.startswith("moder"):
+        return "Medium"
+    return np.nan
+
+
+def normalize_priority(v):
+    if not isinstance(v, str):
+        return np.nan
+    v = v.strip().lower()
+    if v.startswith("high"):
+        return "High Priority"
+    if v.startswith(("med", "mid", "moder")):
+        return "Medium Priority"
+    if v.startswith("low"):
+        return "Low Priority"
+    return np.nan
+
+
+@st.cache_data(show_spinner="Reading and cleaning dataset...")
+def load_and_clean(file_bytes: bytes, file_name: str):
+    log = []
+    buf = io.BytesIO(file_bytes)
+    if file_name.lower().endswith(".csv"):
+        raw = pd.read_csv(buf)
+    else:
+        raw = pd.read_excel(buf, sheet_name=0, header=0)
+
+    if raw.shape[1] < len(BRGY_COLS):
+        raise ValueError(f"Expected at least {len(BRGY_COLS)} columns, found {raw.shape[1]}.")
+
+    df = raw.iloc[:, :len(BRGY_COLS)].copy()
+    df.columns = BRGY_COLS
+    roads = None
+    if raw.shape[1] >= 18 + len(ROAD_COLS):
+        roads = raw.iloc[:, 18:18 + len(ROAD_COLS)].copy()
+        roads.columns = ROAD_COLS
+    n_raw = len(df)
+
+    # text cleanup
+    for col in df.columns:
+        if pd.api.types.is_object_dtype(df[col]) or pd.api.types.is_string_dtype(df[col]):
+            df[col] = df[col].map(strip_invisible)
+            df[col] = df[col].replace("", np.nan)
+
+    # Region / Province / City are only written on the first row of each group
+    df[["Region", "Province", "City"]] = df[["Region", "Province", "City"]].ffill()
+    log.append(("Fill down Region / Province / City (merged-cell layout)", int(raw.iloc[:, :3].isna().any(axis=1).sum())))
+
+    # the row under the headers holds the rubric text and has no barangay name
+    before = len(df)
+    df = df[df["Barangay"].notna()].copy()
+    log.append(("Drop legend / blank rows (no Barangay name)", before - len(df)))
+
+    # priority label
+    before = len(df)
+    df["Priority_Level"] = df["Priority_Level"].map(normalize_priority)
+    df = df.dropna(subset=["Priority_Level"])
+    log.append(("Drop rows with missing / unreadable Priority_Level", before - len(df)))
+    df = df.reset_index(drop=True)
+
+    # numerics
+    for col in ["Latitude", "Longitude", "Households", "Population", "Poverty_Count",
+                "Unemployment_Count", "Water_Access", "Internet_Access"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    # a barangay with zero households AND zero population is a missing record, not a real zero
+    empty = (df["Households"] == 0) & (df["Population"] == 0)
+    if empty.any():
+        df.loc[empty, ["Households", "Population", "Poverty_Count", "Unemployment_Count"]] = np.nan
+        log.append(("Zero households & population treated as missing", int(empty.sum())))
+
+    for col in ["Households", "Population", "Poverty_Count", "Unemployment_Count",
+                "Water_Access", "Internet_Access"]:
+        miss = int(df[col].isna().sum())
+        if miss:
+            df[col] = df[col].fillna(df[col].median())
+            log.append((f"Median imputation: {col}", miss))
+
+    # counts cannot exceed the population
+    for col in ["Poverty_Count", "Unemployment_Count"]:
+        over = df[col] > df["Population"]
+        if over.any():
+            df.loc[over, col] = df.loc[over, "Population"]
+            log.append((f"Cap {col} at Population", int(over.sum())))
+
+    for col in ["Water_Access", "Internet_Access"]:
+        bad = int(((df[col] < 0) | (df[col] > 100)).sum())
+        df[col] = df[col].clip(0, 100)
+        if bad:
+            log.append((f"Clip out-of-range: {col}", bad))
+
+    # Health / School are NEED levels in this dataset (High = no nearby facility)
+    for col in ["Health_Need", "School_Need"]:
+        df[col] = df[col].map(first_word_level)
+        miss = int(df[col].isna().sum())
+        if miss:
+            df[col] = df[col].fillna(df[col].mode().iloc[0])
+            log.append((f"Mode imputation: {col}", miss))
+
+    # Disaster_Risk_Level now contains hazard names -> convert to Low/Medium/High
+    df["Hazard_Level"] = df["Hazard"].map(hazard_level)
+    miss = int(df["Hazard_Level"].isna().sum())
+    if miss:
+        df["Hazard_Level"] = df["Hazard_Level"].fillna(df["Hazard_Level"].mode().iloc[0])
+        log.append(("Mode imputation: Hazard_Level (unrecognized hazard text)", miss))
+    log.append(("Convert hazard names to High/Medium/Low using the dataset legend", len(df)))
+
+    # derived columns used for display and the rubric-based need levels
+    df["Poverty_Pct"] = (df["Poverty_Count"] / df["Population"] * 100).round(1)
+    df["Unemployment_Pct"] = (df["Unemployment_Count"] / df["Population"] * 100).round(1)
+    df["Poverty_Need"] = df["Poverty_Count"].map(need_poverty)
+    df["Unemployment_Need"] = df["Unemployment_Count"].map(need_unemployment)
+    df["Water_Need"] = df["Water_Access"].map(need_water)
+    df["Internet_Need"] = df["Internet_Access"].map(need_internet)
+
+    # ---------------- roads (municipality level) ----------------
+    muni = pd.DataFrame()
+    if roads is not None:
+        roads = roads.dropna(how="all")
+        roads["Municipality"] = roads["Municipality"].map(strip_invisible)
+        for col in ["Total_km", "Fair", "Good", "Poor", "Bad", "Concrete", "Gravel", "Earth"]:
+            roads[col] = pd.to_numeric(roads[col], errors="coerce").fillna(0.0)
+
+        is_total = roads["Municipality"].astype(str).str.contains("Total", case=False, na=False)
+        totals = roads[is_total].copy()
+        detail = roads[~is_total & roads["Municipality"].notna() & roads["Road_Name"].notna()].copy()
+        log.append(("Road table: summary 'Total' rows excluded from road-level analysis", int(is_total.sum())))
+
+        muni = detail.groupby("Municipality").agg(
+            Roads=("Road_Name", "count"), Total_km=("Total_km", "sum"),
+            Good=("Good", "sum"), Fair=("Fair", "sum"), Poor=("Poor", "sum"), Bad=("Bad", "sum"),
+            Concrete=("Concrete", "sum"), Gravel=("Gravel", "sum"), Earth=("Earth", "sum"),
+        ).reset_index()
+        cond = muni[["Good", "Fair", "Poor", "Bad"]].sum(axis=1)
+        surf = muni[["Concrete", "Gravel", "Earth"]].sum(axis=1)
+        muni["Rated_km"] = cond
+        muni["Road_Poor_Bad_Pct"] = np.where(cond > 0, (muni["Poor"] + muni["Bad"]) / cond.replace(0, np.nan) * 100, np.nan)
+        muni["Road_Unpaved_Pct"] = np.where(surf > 0, (muni["Gravel"] + muni["Earth"]) / surf.replace(0, np.nan) * 100, np.nan)
+        muni = muni.round(2)
+
+        pri = totals.copy()
+        pri["Municipality"] = pri["Municipality"].str.replace(r"\s*Total\s*$", "", regex=True).str.strip()
+        pri = pri[~pri["Municipality"].str.lower().str.startswith("all")]
+        muni = muni.merge(pri[["Municipality", "Road_Priority"]], on="Municipality", how="left")
+
+        key = muni.set_index(muni["Municipality"].str.lower())[ROAD_FEATURES]
+        df["_city_key"] = df["City"].str.lower()
+        for col in ROAD_FEATURES:
+            df[col] = df["_city_key"].map(key[col])
+        df = df.drop(columns="_city_key")
+        no_road = sorted(df.loc[df["Road_Poor_Bad_Pct"].isna(), "City"].unique().tolist())
+        log.append(("Barangays in municipalities with no road records (road features left blank)",
+                    int(df["Road_Poor_Bad_Pct"].isna().sum())))
+    else:
+        for col in ROAD_FEATURES:
+            df[col] = np.nan
+
+    log.append(("Rows retained out of rows read", f"{len(df)} / {n_raw}"))
+    return df.reset_index(drop=True), muni, log
+
+
+# ----------------------------------------------------------------------------
+# Data source
+# ----------------------------------------------------------------------------
+with st.sidebar:
+    uploaded = st.file_uploader("Upload Dataset (CSV or Excel)", type=["csv", "xlsx"])
+
+if uploaded is not None:
+    file_bytes, file_name = uploaded.getvalue(), uploaded.name
+elif os.path.exists(DEFAULT_FILE):
+    with open(DEFAULT_FILE, "rb") as fh:
+        file_bytes, file_name = fh.read(), DEFAULT_FILE
+    st.sidebar.caption(f"Using bundled file: {DEFAULT_FILE}")
+else:
+    st.info("Please upload a dataset to view the dashboard.")
+    st.stop()
+
+try:
+    df, muni, log = load_and_clean(file_bytes, file_name)
+except Exception as exc:
+    st.error(f"Unable to read the dataset: {exc}")
+    st.stop()
+
+if len(df) < 30 or df["Priority_Level"].nunique() < 2:
+    st.error("Not enough labelled barangays to train the classifiers.")
+    st.stop()
+
+has_roads = not muni.empty
+
+# ----------------------------------------------------------------------------
+# Sidebar controls
+# ----------------------------------------------------------------------------
+with st.sidebar:
+    st.markdown("---")
+    use_roads = st.checkbox(
+        "Add municipal road indicators as model features", value=False, disabled=not has_roads,
+        help="Road data is per municipality, not per barangay, and is missing for some municipalities "
+             "(filled with the median). Off by default.",
+    )
+    features = BASE_FEATURES + (ROAD_FEATURES if use_roads else [])
+    k_features = st.slider("Retained features (k)", 3, len(features), min(8, len(features)))
+
+# ----------------------------------------------------------------------------
+# Modelling
+# ----------------------------------------------------------------------------
+def build_matrix(frame: pd.DataFrame, feats):
+    X = frame[feats].copy()
+    for col in ("Health_Need", "School_Need", "Hazard_Level"):
+        if col in X:
+            X[col] = X[col].map(LEVEL_NUM)
+    for col in ROAD_FEATURES:
+        if col in X:
+            X[col] = X[col].fillna(X[col].median()).fillna(0.0)
+    return X.astype(float)
+
+
+def make_pipeline(estimator, k):
+    # scaling and feature selection live inside the pipeline so they are fit on training data only
+    return Pipeline([
+        ("scale", MinMaxScaler()),
+        ("select", SelectKBest(partial(mutual_info_classif, random_state=42), k=k)),
+        ("clf", estimator),
+    ])
+
+
+def get_models():
+    return {
+        "Random Forest": RandomForestClassifier(n_estimators=300, random_state=42),
+        "Decision Tree": DecisionTreeClassifier(random_state=42),
+        "Gaussian Naive Bayes": GaussianNB(),
+        "Support Vector Machine": SVC(kernel="rbf", random_state=42),
+    }
+
+
+@st.cache_data(show_spinner="Training classifiers...")
+def run_models(X: pd.DataFrame, y: np.ndarray, k: int):
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+    rows, fitted, cms = [], {}, {}
+    for name, est in get_models().items():
+        pipe = make_pipeline(est, k).fit(X_tr, y_tr)
+        fitted[name] = pipe
+        tr_pred, te_pred = pipe.predict(X_tr), pipe.predict(X_te)
+        cv_acc = cross_val_score(make_pipeline(get_models()[name], k), X_tr, y_tr, cv=cv, scoring="accuracy").mean()
+        rows.append({
+            "Model": name,
+            "Train Accuracy": accuracy_score(y_tr, tr_pred),
+            "CV Accuracy": float(cv_acc),
+            "Test Accuracy": accuracy_score(y_te, te_pred),
+            "Precision": precision_score(y_te, te_pred, average="macro", zero_division=0),
+            "Recall": recall_score(y_te, te_pred, average="macro", zero_division=0),
+            "F1": f1_score(y_te, te_pred, average="macro", zero_division=0),
+        })
+        cms[name] = confusion_matrix(y_te, te_pred, labels=[0, 1, 2])
+
+    rf_pipe = fitted["Random Forest"]
+    mask = rf_pipe.named_steps["select"].get_support()
+    selected = [f for f, m in zip(X.columns, mask) if m]
+    rf_imp = pd.Series(rf_pipe.named_steps["clf"].feature_importances_, index=selected)
+
+    # out-of-sample predictions for every barangay (each one is predicted by a model that never saw it)
+    cv_pred = cross_val_predict(make_pipeline(get_models()["Random Forest"], k), X, y, cv=cv)
+
+    mi_all = pd.Series(
+        mutual_info_classif(MinMaxScaler().fit_transform(X), y, random_state=42), index=X.columns
+    )
+    return {
+        "results": pd.DataFrame(rows).set_index("Model"), "cms": cms, "selected": selected,
+        "rf_imp": rf_imp, "cv_pred": cv_pred, "mi": mi_all, "y_te": y_te,
+        "n_train": len(y_tr), "n_test": len(y_te),
+    }
+
+
+X = build_matrix(df, features)
+y = df["Priority_Level"].map(PRIORITY_CODE).values
+out = run_models(X, y, k_features)
+results_df, cms, selected_features = out["results"], out["cms"], out["selected"]
+rf_importance, mi_all, y_te = out["rf_imp"], out["mi"], out["y_te"]
+df["Predicted_Priority"] = [CODE_PRIORITY[c] for c in out["cv_pred"]]
+
+# primary service gap: the dimension where the barangay ranks worst relative to all others
+severity = pd.DataFrame({
+    "Poverty": df["Poverty_Count"].rank(pct=True),
+    "Unemployment": df["Unemployment_Count"].rank(pct=True),
+    "Water": 1 - df["Water_Access"].rank(pct=True),
+    "Internet": 1 - df["Internet_Access"].rank(pct=True),
+    "Health": df["Health_Need"].map(LEVEL_NUM).rank(pct=True),
+    "School": df["School_Need"].map(LEVEL_NUM).rank(pct=True),
+    "Hazard": df["Hazard_Level"].map(LEVEL_NUM).rank(pct=True),
+})
+df["Primary_Gap"] = severity.idxmax(axis=1)
+
+
+def show(fig):
+    st.pyplot(fig)
+    plt.close(fig)
+
+
+def clean_axes(ax):
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+# ----------------------------------------------------------------------------
+# Tabs
+# ----------------------------------------------------------------------------
+tabs = st.tabs([
+    "Overview",
+    "Need Indicators",
+    "Road Network",
+    "Model Performance",
+    "Feature Importance",
+    "Confusion Matrix",
+    "Priority Registry",
+    "Policy Recommendations",
+    "Data Preparation Log",
+])
+
+# ---------------------------- Overview ---------------------------------------
+with tabs[0]:
+    counts = df["Priority_Level"].value_counts().reindex(PRIORITY_ORDER, fill_value=0)
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Barangays evaluated", len(df))
+    c2.metric("Municipalities", df["City"].nunique())
+    c3.metric("High Priority", int(counts["High Priority"]))
+    c4.metric("Medium Priority", int(counts["Medium Priority"]))
+    c5.metric("Low Priority", int(counts["Low Priority"]))
+
+    st.markdown("### Priority Map")
+    shown = st.multiselect("Priority levels shown on map", PRIORITY_ORDER, default=PRIORITY_ORDER, key="map_filter")
+    map_df = df[df["Priority_Level"].isin(shown)].copy()
+    if map_df.empty:
+        st.info("Select at least one priority level.")
+    else:
+        map_df["color"] = map_df["Priority_Level"].map(PALETTE)
+        st.map(map_df, latitude="Latitude", longitude="Longitude", color="color", size=250)
+        st.caption("Red = High, amber = Medium, green = Low priority.")
+
+    st.markdown("### Priority Distribution")
+    colA, colB = st.columns(2)
+    with colA:
+        bd_labels = {
+            "City": "Municipality", "Hazard": "Hazard type", "Hazard_Level": "Hazard level",
+            "Health_Need": "Health facility need", "School_Need": "School access need",
+            "Poverty_Need": "Poverty need", "Unemployment_Need": "Unemployment need",
+            "Water_Need": "Water need", "Internet_Need": "Internet need",
+        }
+        breakdown = st.selectbox("Barangay count breakdown by:", list(bd_labels), format_func=bd_labels.get)
+        ct = pd.crosstab(df[breakdown], df["Priority_Level"])
+        ct = ct.reindex(columns=[c for c in PRIORITY_ORDER if c in ct.columns], fill_value=0)
+        fig, ax = plt.subplots(figsize=(8, 4.2))
+        ct.plot(kind="bar", stacked=True, ax=ax, color=[PALETTE[c] for c in ct.columns])
+        ax.set_ylabel("Barangay count")
+        ax.set_xlabel(bd_labels[breakdown])
+        ax.legend(title="Priority", frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+        plt.xticks(rotation=60, ha="right", fontsize=8)
+        clean_axes(ax)
+        plt.tight_layout()
+        show(fig)
+
+    with colB:
+        num_labels = {
+            "Poverty_Count": "Poor residents", "Unemployment_Count": "Unemployed residents",
+            "Poverty_Pct": "Poverty (% of population)", "Unemployment_Pct": "Unemployment (% of population)",
+            "Water_Access": "Water access (%)", "Internet_Access": "Internet access (%)",
+            "Population": "Population", "Households": "Households",
+        }
+        ind = st.selectbox("Average indicator by municipality:", list(num_labels), format_func=num_labels.get)
+        line_df = df.groupby(["City", "Priority_Level"])[ind].mean().unstack()
+        line_df = line_df.reindex(columns=[c for c in PRIORITY_ORDER if c in line_df.columns])
+        fig2, ax2 = plt.subplots(figsize=(8, 4.2))
+        line_df.plot(kind="line", marker="o", ax=ax2, color=[PALETTE[c] for c in line_df.columns])
+        ax2.set_xticks(range(len(line_df.index)))
+        ax2.set_xticklabels(line_df.index, rotation=60, ha="right", fontsize=8)
+        ax2.set_ylabel(f"Average {num_labels[ind].lower()}")
+        ax2.set_xlabel("Municipality")
+        ax2.legend(title="Priority", frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+        clean_axes(ax2)
+        plt.tight_layout()
+        show(fig2)
+        st.caption("Gaps in a line mean that municipality has no barangay at that priority level.")
+
+    st.write(
+        f"Across the {len(df)} evaluated barangays, {int(counts['High Priority'])} "
+        f"({counts['High Priority'] / len(df):.1%}) are classified High Priority and need immediate intervention."
+    )
+
+    st.markdown("### Indicator Averages by Priority Level")
+    avg_cols = ["Population", "Households", "Poverty_Count", "Unemployment_Count",
+                "Poverty_Pct", "Unemployment_Pct", "Water_Access", "Internet_Access"]
+    summary = df.groupby("Priority_Level")[avg_cols].mean().round(2)
+    summary = summary.reindex([c for c in PRIORITY_ORDER if c in summary.index])
+    summary.columns = [num_labels.get(c, c) for c in summary.columns]
+    st.dataframe(summary, width="stretch")
+
+# ---------------------------- Need indicators -------------------------------
+with tabs[1]:
+    st.markdown("### Share of Barangays with High Need, by Municipality")
+    high_share = pd.DataFrame({
+        label: df.groupby("City")[col].apply(lambda s: (s == "High").mean() * 100)
+        for label, col in NEED_COLS.items()
+    })
+    high_share = high_share.loc[high_share.mean(axis=1).sort_values(ascending=False).index]
+
+    fig, ax = plt.subplots(figsize=(10, 0.45 * len(high_share) + 1.5))
+    im = ax.imshow(high_share.values, cmap="Reds", aspect="auto", vmin=0, vmax=100)
+    ax.set_xticks(range(high_share.shape[1]))
+    ax.set_xticklabels(high_share.columns)
+    ax.set_yticks(range(high_share.shape[0]))
+    ax.set_yticklabels(high_share.index)
+    for i in range(high_share.shape[0]):
+        for j in range(high_share.shape[1]):
+            v = high_share.values[i, j]
+            ax.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=8, color="white" if v > 55 else "black")
+    cbar = fig.colorbar(im, ax=ax)
+    cbar.set_label("% of barangays at High need")
+    plt.tight_layout()
+    show(fig)
+    st.caption("High need follows the dataset rubric: 300+ poor residents, 100+ unemployed residents, "
+               "water access below 73%, internet below 20%, High health/school need, High hazard level.")
+
+    st.markdown("### Indicator Distribution by Priority Level")
+    dist_var = st.selectbox("Indicator:", list(num_labels), format_func=num_labels.get, key="dist_var")
+    groups = [df.loc[df["Priority_Level"] == p, dist_var].dropna() for p in PRIORITY_ORDER]
+    fig, ax = plt.subplots(figsize=(8, 3.8))
+    bp = ax.boxplot(groups, tick_labels=PRIORITY_ORDER, patch_artist=True, showfliers=True)
+    for patch, p in zip(bp["boxes"], PRIORITY_ORDER):
+        patch.set_facecolor(PALETTE[p])
+        patch.set_alpha(0.6)
+    for med in bp["medians"]:
+        med.set_color("black")
+    ax.set_ylabel(num_labels[dist_var])
+    clean_axes(ax)
+    plt.tight_layout()
+    show(fig)
+
+    st.markdown("### Categorical Needs vs Priority")
+    cat_choice = st.radio("Need dimension:", ["Health_Need", "School_Need", "Hazard_Level"], horizontal=True,
+                          format_func=lambda c: FRIENDLY[c])
+    cat_ct = pd.crosstab(df[cat_choice], df["Priority_Level"]).reindex(["High", "Medium", "Low"])
+    cat_ct = cat_ct.reindex(columns=PRIORITY_ORDER, fill_value=0).fillna(0).astype(int)
+    st.dataframe(cat_ct, width="stretch")
+    st.write("Health, school and hazard columns are need levels: **High means the greatest need** "
+             "(no nearby facility, or most severe hazard).")
+
+# ---------------------------- Road network ----------------------------------
+with tabs[2]:
+    st.markdown("### Municipal Road Network")
+    if not has_roads:
+        st.info("The uploaded file has no road table, so this tab is empty.")
+    else:
+        rm = muni.copy()
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Municipalities with road data", len(rm))
+        c2.metric("Roads recorded", int(rm["Roads"].sum()))
+        c3.metric("Total length (km)", f"{rm['Total_km'].sum():,.1f}")
+
+        colA, colB = st.columns(2)
+        with colA:
+            cond = rm.set_index("Municipality")[["Good", "Fair", "Poor", "Bad"]]
+            cond = cond.loc[cond.sum(axis=1).sort_values(ascending=False).index]
+            fig, ax = plt.subplots(figsize=(7, 4.2))
+            cond.plot(kind="bar", stacked=True, ax=ax, color=["#16a34a", "#84cc16", "#f59e0b", "#b91c1c"])
+            ax.set_ylabel("Kilometres")
+            ax.set_xlabel("")
+            ax.set_title("Road condition (km)", fontsize=10)
+            ax.legend(frameon=False)
+            plt.xticks(rotation=60, ha="right", fontsize=8)
+            clean_axes(ax)
+            plt.tight_layout()
+            show(fig)
+        with colB:
+            surf = rm.set_index("Municipality")[["Concrete", "Gravel", "Earth"]]
+            surf = surf.loc[surf.sum(axis=1).sort_values(ascending=False).index]
+            fig, ax = plt.subplots(figsize=(7, 4.2))
+            surf.plot(kind="bar", stacked=True, ax=ax, color=["#1e40af", "#94a3b8", "#a16207"])
+            ax.set_ylabel("Kilometres")
+            ax.set_xlabel("")
+            ax.set_title("Road surface (km)", fontsize=10)
+            ax.legend(frameon=False)
+            plt.xticks(rotation=60, ha="right", fontsize=8)
+            clean_axes(ax)
+            plt.tight_layout()
+            show(fig)
+
+        table = rm[["Municipality", "Roads", "Total_km", "Road_Poor_Bad_Pct", "Road_Unpaved_Pct", "Road_Priority"]].copy()
+        table.columns = ["Municipality", "Roads", "Total km", "Poor/Bad (% of rated km)", "Unpaved (% of km)", "Road priority"]
+        table = table.sort_values("Poor/Bad (% of rated km)", ascending=False, na_position="last")
+        st.dataframe(table, width="stretch", hide_index=True)
+
+        missing = sorted(set(df["City"]) - set(rm["Municipality"]))
+        st.write(
+            "Road records are listed per municipality and are not linked to individual barangays, so they are "
+            "shown here as municipal context. "
+            + (f"No road records exist for: {', '.join(missing)}. " if missing else "")
+            + "Municipalities whose roads are all 'Not rated' show no condition percentage."
+        )
+
+# ---------------------------- Model performance -----------------------------
+with tabs[3]:
+    st.markdown("### Algorithm Performance Metrics")
+    st.caption(f"{out['n_train']} barangays for training, {out['n_test']} held out for testing. "
+               "Feature scaling and selection are fit on the training split only.")
+    disp = results_df.copy().round(3)
+    st.dataframe(disp.style.highlight_max(axis=0, color="#dbeafe"), width="stretch")
+
+    fig, ax = plt.subplots(figsize=(10, 3.5))
+    results_df["F1"].sort_values().plot(kind="barh", ax=ax, color="#1e40af")
+    ax.set_xlabel("Macro F1 Score")
+    clean_axes(ax)
+    plt.tight_layout()
+    show(fig)
+
+    best_model = results_df["F1"].idxmax()
+    st.write(
+        f"With {k_features} retained features, **{best_model}** achieves the highest macro F1 score "
+        f"({results_df.loc[best_model, 'F1']:.3f}). Macro F1 weighs all three priority levels equally, which matters "
+        f"because Low Priority barangays are the smallest group."
+    )
+    gap = results_df["Train Accuracy"] - results_df["Test Accuracy"]
+    overfit = gap[gap > 0.15]
+    if not overfit.empty:
+        st.caption("Large train-vs-test gap (possible overfitting): " + ", ".join(overfit.index))
+
+# ---------------------------- Feature importance ----------------------------
+with tabs[4]:
+    st.markdown("### Feature Importance Analysis")
+    mi_sorted = mi_all.sort_values(ascending=False)
+    mi_plot = mi_sorted.head(k_features).sort_values()
+    mi_plot.index = [FRIENDLY[i] for i in mi_plot.index]
+
+    c1, c2 = st.columns(2)
+    with c1:
+        fig, ax = plt.subplots(figsize=(6, 4))
+        mi_plot.plot(kind="barh", ax=ax, color="#0e7490")
+        ax.set_xlabel("Mutual Information Score")
+        ax.set_title("Top features by mutual information", fontsize=10)
+        clean_axes(ax)
+        plt.tight_layout()
+        show(fig)
+    with c2:
+        rf_plot = rf_importance.sort_values()
+        rf_plot.index = [FRIENDLY[i] for i in rf_plot.index]
+        fig, ax = plt.subplots(figsize=(6, 4))
+        rf_plot.plot(kind="barh", ax=ax, color="#7c3aed")
+        ax.set_xlabel("Random Forest Importance")
+        ax.set_title("Random Forest on the retained features", fontsize=10)
+        clean_axes(ax)
+        plt.tight_layout()
+        show(fig)
+
+    top3 = [FRIENDLY[i] for i in mi_sorted.head(3).index]
+    rf_top = FRIENDLY[rf_importance.idxmax()]
+    st.write(
+        f"The mutual information filter ranks **{', '.join(top3)}** as the three strongest predictors of priority level. "
+        f"The Random Forest relies most on **{rf_top}** among the {len(selected_features)} retained features."
+    )
+
+# ---------------------------- Confusion matrix ------------------------------
+with tabs[5]:
+    st.markdown("### Confusion Matrix")
+    cm_model = st.selectbox("Select classifier to audit:", list(cms.keys()), key="cm_select")
+    cm = cms[cm_model]
+    labels = ["Low", "Medium", "High"]
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        fig, ax = plt.subplots(figsize=(4, 3.5))
+        ax.imshow(cm, cmap="Blues")
+        ax.set_xticks(range(3))
+        ax.set_xticklabels(labels)
+        ax.set_yticks(range(3))
+        ax.set_yticklabels(labels)
+        ax.set_xlabel("Predicted")
+        ax.set_ylabel("Actual")
+        for i in range(3):
+            for j in range(3):
+                ax.text(j, i, int(cm[i, j]), ha="center", va="center",
+                        color="white" if cm[i, j] > cm.max() / 2 else "black")
+        plt.tight_layout()
+        show(fig)
+    with c2:
+        st.write("")
+        acc = np.trace(cm) / max(cm.sum(), 1)
+        high_total = int(cm[2].sum())
+        high_correct = int(cm[2, 2])
+        st.markdown(f"**Test accuracy:** {acc:.3f}")
+        st.markdown(f"**High Priority recall:** {high_correct} of {high_total} actual High Priority barangays found")
+        st.write(
+            "Read each row as the true priority level and each column as what the model predicted. Numbers on the "
+            "diagonal are correct. The bottom row matters most: a High Priority barangay predicted as Medium or Low "
+            "is a community that could be overlooked."
+        )
+
+# ---------------------------- Registry --------------------------------------
+with tabs[6]:
+    st.markdown("### Barangay Priority Registry")
+    registry = df[[
+        "City", "Barangay", "Priority_Level", "Predicted_Priority", "Population", "Poverty_Count",
+        "Unemployment_Count", "Water_Access", "Internet_Access", "Health_Need", "School_Need",
+        "Hazard", "Hazard_Level", "Primary_Gap",
+    ]].rename(columns={
+        "City": "Municipality", "Priority_Level": "Actual Priority",
+        "Predicted_Priority": "Predicted Priority (cross-validated)",
+        "Poverty_Count": "Poor Residents", "Unemployment_Count": "Unemployed Residents",
+        "Water_Access": "Water Access (%)", "Internet_Access": "Internet Access (%)",
+        "Health_Need": "Health Need", "School_Need": "School Need",
+        "Hazard": "Hazard", "Hazard_Level": "Hazard Level", "Primary_Gap": "Primary Gap",
+    })
+
+    colA, colB, colC = st.columns(3)
+    with colA:
+        city_filter = st.selectbox("Filter by municipality", ["All"] + sorted(registry["Municipality"].unique()), key="city_filter")
+    with colB:
+        pri_filter = st.selectbox("Filter by actual priority", ["All"] + PRIORITY_ORDER, key="pri_filter")
+    with colC:
+        name_filter = st.text_input("Search barangay name", key="name_filter")
+
+    view = registry.copy()
+    if city_filter != "All":
+        view = view[view["Municipality"] == city_filter]
+    if pri_filter != "All":
+        view = view[view["Actual Priority"] == pri_filter]
+    if name_filter:
+        view = view[view["Barangay"].str.contains(name_filter, case=False, na=False, regex=False)]
+
+    rank = {"High Priority": 2, "Medium Priority": 1, "Low Priority": 0}
+    view = (view.assign(_r=view["Actual Priority"].map(rank))
+                .sort_values(["_r", "Municipality", "Barangay"], ascending=[False, True, True])
+                .drop(columns="_r"))
+    st.dataframe(view, width="stretch", hide_index=True)
+    st.download_button("Download registry as CSV", data=view.to_csv(index=False).encode("utf-8"),
+                       file_name="barangay_priority_registry.csv", mime="text/csv")
+    st.write(f"Showing {len(view)} barangays, of which {int((view['Actual Priority'] == 'High Priority').sum())} "
+             f"are High Priority. Predictions come from 5-fold cross-validation, so each barangay was "
+             f"predicted by a model that did not train on it.")
+
+# ---------------------------- Policy recommendations ------------------------
+with tabs[7]:
+    st.markdown("### Policy Recommendations & Gap Analysis")
+    hp = df[df["Predicted_Priority"] == "High Priority"].copy()
+    if hp.empty:
+        st.write("No barangays are predicted as High Priority under the selected settings.")
+    else:
+        c1, c2 = st.columns(2)
+        with c1:
+            gap_city = hp.groupby(["City", "Primary_Gap"]).size().reset_index(name="Barangays")
+            gap_city = gap_city.sort_values(["Barangays", "City"], ascending=[False, True])
+            gap_city = gap_city.rename(columns={"City": "Municipality", "Primary_Gap": "Primary Gap"})
+            st.dataframe(gap_city, width="stretch", hide_index=True)
+        with c2:
+            top_gaps = hp["Primary_Gap"].value_counts()
+            fig, ax = plt.subplots(figsize=(6, 3.4))
+            top_gaps.sort_values().plot(kind="barh", ax=ax, color="#dc2626")
+            ax.set_xlabel("Number of barangays")
+            clean_axes(ax)
+            plt.tight_layout()
+            show(fig)
+
+        top_gap, top_n = top_gaps.index[0], int(top_gaps.iloc[0])
+        st.markdown("#### Automated Recommendations")
+        st.write(f"Across the {len(hp)} barangays predicted as High Priority, **{top_gap.lower()}** is the most frequent "
+                 f"primary gap, affecting {top_n} barangays. Suggested response: {GAP_ACTIONS[top_gap]}")
+        worst = gap_city.iloc[0]
+        st.write(f"**{worst['Municipality']}** has the largest cluster of High Priority barangays sharing one gap "
+                 f"({worst['Barangays']} barangays, **{worst['Primary Gap'].lower()}**).")
+
+        by_city = hp.groupby("City").size().sort_values(ascending=False)
+        st.write("High Priority barangays per municipality: " + ", ".join(f"{c} ({n})" for c, n in by_city.items()) + ".")
+
+        with st.expander("What each gap means and the suggested response"):
+            st.table(pd.DataFrame({"Gap": list(GAP_ACTIONS), "Suggested response": list(GAP_ACTIONS.values())}))
+
+        detail = hp[["City", "Barangay", "Primary_Gap", "Poverty_Count", "Unemployment_Count",
+                     "Water_Access", "Internet_Access", "Health_Need", "School_Need", "Hazard"]].rename(columns={
+            "City": "Municipality", "Primary_Gap": "Primary Gap", "Poverty_Count": "Poor Residents",
+            "Unemployment_Count": "Unemployed Residents", "Water_Access": "Water Access (%)",
+            "Internet_Access": "Internet Access (%)", "Health_Need": "Health Need", "School_Need": "School Need",
+        })
+        detail["Suggested Response"] = detail["Primary Gap"].map(GAP_ACTIONS)
+        st.dataframe(detail, width="stretch", hide_index=True)
+        st.download_button("Download recommendations as CSV", data=detail.to_csv(index=False).encode("utf-8"),
+                           file_name="barangay_policy_recommendations.csv", mime="text/csv")
+
+# ---------------------------- Data prep log ---------------------------------
+with tabs[8]:
+    st.markdown("### Data Preparation Log")
+    log_df = pd.DataFrame(log, columns=["Step", "Rows affected"])
+    log_df["Rows affected"] = log_df["Rows affected"].astype(str)
+    st.dataframe(log_df, width="stretch", hide_index=True)
+    st.write(
+        "Poverty in the source file is stored as a **count of poor residents** (despite the column name "
+        "`poverty_rate`), and Unemployment as a count of unemployed residents. The dashboard keeps them as counts, "
+        "matching the dataset rubric, and also shows them as a percentage of population. Health, school and hazard "
+        "columns are need levels where High means greatest need."
+    )
