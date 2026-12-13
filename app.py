@@ -900,9 +900,10 @@ with tabs[5]:
         st.markdown(f"**Test accuracy:** {acc:.3f}")
         st.markdown(f"**High Priority recall:** {high_correct} of {high_total} actual High Priority barangays found")
         st.write(
-            "Read each row as the true priority level and each column as what the model predicted. Numbers on the "
-            "diagonal are correct. The bottom row matters most: a High Priority barangay predicted as Medium or Low "
-            "is a community that could be overlooked."
+            "The confusion matrix provides a detailed audit of the model's predictions during testing. "
+            "A high number in the bottom-right diagonal indicates the model successfully identifies actual "
+            "High Priority barangays without falsely downgrading them to lower tiers, which is critical "
+            "for ensuring vulnerable communities are not missed."
         )
 
 # ---------------------------- Registry --------------------------------------
