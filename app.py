@@ -12,9 +12,9 @@ import matplotlib.pyplot as plt
 import streamlit as st
 
 try:
-    import pydeck as pdk
+    import plotly.graph_objects as go
 except ImportError:  # shown as a friendly message where the map is drawn
-    pdk = None
+    go = None
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.naive_bayes import GaussianNB
@@ -275,7 +275,7 @@ MAX_ROAD_DIST = 0.08     # degrees (~9 km): a matched road must lie this close t
 
 ROAD_LEVELS = ["High", "Medium", "Low", "Not rated"]
 ROAD_RGB = {"High": [220, 38, 38], "Medium": [249, 115, 22], "Low": [22, 163, 74], "Not rated": [148, 163, 184]}
-PRIORITY_RGB = {k: [int(v[i:i + 2], 16) for i in (1, 3, 5)] for k, v in PALETTE.items()}
+ROAD_HEX = {"High": "#dc2626", "Medium": "#f97316", "Low": "#16a34a", "Not rated": "#94a3b8"}
 
 _TYPE_WORDS = {
     "rd": "road", "road": "road", "st": "street", "str": "street", "street": "street",
@@ -475,15 +475,37 @@ def ensure_road_geometry(roads, brgys):
 
 
 def priority_view_state(frame, city):
-    """Camera that fits the barangays of the chosen municipality (or the whole province)."""
+    """(lat, lon, zoom) that fits the barangays of the chosen municipality, or the whole province."""
     sub = frame if city == "All municipalities" else frame[frame["City"] == city]
     sub = sub.dropna(subset=["Latitude", "Longitude"])
     if sub.empty:
-        return pdk.ViewState(latitude=8.5, longitude=125.8, zoom=8, pitch=0, bearing=0)
-    lat, lon = float(sub["Latitude"].mean()), float(sub["Longitude"].mean())
+        return 8.5, 125.8, 8.0
     span = max(sub["Latitude"].max() - sub["Latitude"].min(), sub["Longitude"].max() - sub["Longitude"].min(), 0.02)
-    zoom = float(np.clip(np.log2(560 / span), 6, 13))   # ~560 px per span at this zoom; wider area -> lower zoom
-    return pdk.ViewState(latitude=lat, longitude=lon, zoom=round(zoom, 1), pitch=0, bearing=0)
+    zoom = float(np.clip(np.log2(394 / span), 6, 13))    # Plotly map zoom (512 px tiles)
+    return float(sub["Latitude"].mean()), float(sub["Longitude"].mean()), round(zoom, 1)
+
+
+def base_map(lat, lon, zoom):
+    """Plotly map figure on free OpenStreetMap-style tiles (no token needed). Works on old and new Plotly."""
+    fig = go.Figure()
+    layout = dict(style="carto-positron", center=dict(lat=lat, lon=lon), zoom=zoom)
+    fig.update_layout(
+        **({"map": layout} if hasattr(go, "Scattermap") else {"mapbox": layout}),
+        margin=dict(l=0, r=0, t=0, b=0), height=640, legend=dict(orientation="h", y=1.02, x=0),
+        hoverlabel=dict(font_size=13),
+    )
+    return fig
+
+
+def map_trace(**kw):
+    return (go.Scattermap if hasattr(go, "Scattermap") else go.Scattermapbox)(**kw)
+
+
+def show_map(fig):
+    try:
+        st.plotly_chart(fig, width="stretch")
+    except TypeError:               # older Streamlit
+        st.plotly_chart(fig, use_container_width=True)
 
 
 def legend_html(items):
@@ -875,8 +897,8 @@ with tabs[0]:
     c5.metric("Low Priority", int(counts["Low Priority"]))
 
     st.markdown("### Priority Map")
-    if pdk is None:
-        st.error("The map needs pydeck. Install it with:  pip install pydeck")
+    if go is None:
+        st.error("The map needs Plotly. Install it with:  pip install plotly")
     else:
         mc1, mc2 = st.columns([3, 2])
         with mc1:
@@ -884,40 +906,43 @@ with tabs[0]:
                                 horizontal=True, key="map_mode")
         with mc2:
             zoom_city = st.selectbox("Zoom to", ["All municipalities"] + sorted(df["City"].unique()), key="map_zoom")
-        view_state = priority_view_state(df, zoom_city)
+        v_lat, v_lon, v_zoom = priority_view_state(df, zoom_city)
 
         if map_mode.startswith("Priority"):
             # ---------- dots: one per barangay, red / orange / green ----------
             shown = st.multiselect("Priority levels shown on map", PRIORITY_ORDER, default=PRIORITY_ORDER, key="map_filter")
-            map_df = df[df["Priority_Level"].isin(shown)].dropna(subset=["Latitude", "Longitude"]).copy()
+            map_df = df[df["Priority_Level"].isin(shown)].dropna(subset=["Latitude", "Longitude"])
             if map_df.empty:
                 st.info("Select at least one priority level.")
             else:
-                map_df["color"] = map_df["Priority_Level"].map(PRIORITY_RGB)
-                dots = pdk.Layer(
-                    "ScatterplotLayer", data=map_df[["Barangay", "City", "Priority_Level", "Predicted_Priority",
-                                                     "Latitude", "Longitude", "color"]],
-                    get_position=["Longitude", "Latitude"], get_fill_color="color",
-                    radius_units="pixels", get_radius=6,
-                    stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1, pickable=True,
-                )
-                st.pydeck_chart(pdk.Deck(
-                    layers=[dots], initial_view_state=view_state, map_style="light", map_provider="carto",
-                    tooltip={"html": "<b>{Barangay}</b><br/>{City}<br/>Actual: {Priority_Level}<br/>"
-                                     "Predicted: {Predicted_Priority}"},
-                ), height=600)
-                st.markdown(legend_html([("High Priority", PALETTE["High Priority"]),
-                                         ("Medium Priority", PALETTE["Medium Priority"]),
-                                         ("Low Priority", PALETTE["Low Priority"])]), unsafe_allow_html=True)
+                fig = base_map(v_lat, v_lon, v_zoom)
+                for level in PRIORITY_ORDER:
+                    sub = map_df[map_df["Priority_Level"] == level]
+                    if sub.empty:
+                        continue
+                    fig.add_trace(map_trace(
+                        lat=sub["Latitude"], lon=sub["Longitude"], mode="markers", name=level,
+                        marker=dict(size=11, color=PALETTE[level], opacity=0.9),
+                        customdata=np.stack([sub["Barangay"], sub["City"], sub["Priority_Level"],
+                                             sub["Predicted_Priority"]], axis=-1),
+                        hovertemplate="<b>%{customdata[0]}</b><br>%{customdata[1]}<br>Actual: %{customdata[2]}"
+                                      "<br>Predicted: %{customdata[3]}<extra></extra>",
+                    ))
+                show_map(fig)
         elif not has_roads:
             st.info("The uploaded file has no road table, so the road map is not available.")
         else:
             # ---------- lines: one per road, coloured by the road's own priority ----------
             road_levels = st.multiselect("Road priority shown", ROAD_LEVELS, default=["High", "Medium", "Low"],
                                          key="road_map_filter")
-            show_approx = st.checkbox("Also draw straight lines for roads not found in OpenStreetMap "
-                                      "(only roads named after two or more barangays)", value=False, key="road_approx")
-            show_dots = st.checkbox("Show barangay dots under the roads", value=False, key="road_dots")
+            oc1, oc2, oc3 = st.columns(3)
+            with oc1:
+                show_names = st.checkbox("Show road names on the map", value=True, key="road_names")
+            with oc2:
+                show_dots = st.checkbox("Show barangay dots", value=False, key="road_dots")
+            with oc3:
+                show_approx = st.checkbox("Straight lines for roads not found in OpenStreetMap", value=False,
+                                          key="road_approx", help="Only for roads named after two or more barangays.")
 
             if st.session_state.get("geom_failed"):
                 for city, msg in st.session_state["geom_failed"].items():
@@ -928,45 +953,46 @@ with tabs[0]:
             ensure_road_geometry(road_detail, df)
             lines, road_status = build_road_lines(geometry_store()["rev"], road_detail, df)
 
-            if lines.empty:
-                st.info("No road lines are available yet. They are downloaded from OpenStreetMap the first time "
-                        "this view is opened, so the computer running the dashboard needs internet access once.")
-            else:
+            if lines.empty or not (lines["Line"] == "OpenStreetMap line").any():
+                st.warning("No road lines could be placed yet. The road shapes are downloaded from OpenStreetMap "
+                           "the first time this view opens, so the computer running Streamlit needs internet access. "
+                           "Fix the connection and press 'Retry download'.")
+            if not lines.empty:
                 vis = lines[lines["Road_Priority"].isin(road_levels)]
                 if not show_approx:
                     vis = vis[vis["Line"] == "OpenStreetMap line"]
                 if zoom_city != "All municipalities":
                     vis = vis[vis["Municipality"] == zoom_city]
-                layers = []
+
+                fig = base_map(v_lat, v_lon, v_zoom)
                 if show_dots:
-                    d = df.dropna(subset=["Latitude", "Longitude"]).copy()
-                    d["color"] = d["Priority_Level"].map(PRIORITY_RGB)
-                    layers.append(pdk.Layer(
-                        "ScatterplotLayer", data=d[["Barangay", "City", "Priority_Level", "Latitude", "Longitude", "color"]],
-                        get_position=["Longitude", "Latitude"], get_fill_color="color",
-                        radius_units="pixels", get_radius=4, opacity=0.55,
-                    ))
-                if vis.empty:
-                    if not (lines["Line"] == "OpenStreetMap line").any():
-                        st.warning("No road lines could be placed yet: the OpenStreetMap download did not succeed. "
-                                   "Check the internet connection of the computer running Streamlit, then press "
-                                   "'Retry download'.")
-                    else:
-                        st.info("No road lines match the current filters.")
-                else:
-                    layers.insert(0, pdk.Layer(
-                        "PathLayer", data=vis[["Municipality", "Road_Name", "Road_Priority", "Total_km", "Line", "path", "color"]],
-                        get_path="path", get_color="color", width_units="pixels", get_width=4,
-                        width_min_pixels=2, pickable=True, cap_rounded=True, joint_rounded=True,
-                    ))
-                st.pydeck_chart(pdk.Deck(
-                    layers=layers, initial_view_state=view_state, map_style="light", map_provider="carto",
-                    tooltip={"html": "<b>{Road_Name}</b><br/>{Municipality}<br/>Road priority: {Road_Priority}<br/>"
-                                     "{Total_km} km<br/><i>{Line}</i>"},
-                ), height=600)
-                st.markdown(legend_html([("High", "#dc2626"), ("Medium", "#f97316"), ("Low", "#16a34a"),
-                                         ("Not rated", "#94a3b8")]) + " &nbsp; (road priority from the dataset)",
-                            unsafe_allow_html=True)
+                    d = df.dropna(subset=["Latitude", "Longitude"])
+                    fig.add_trace(map_trace(
+                        lat=d["Latitude"], lon=d["Longitude"], mode="markers", name="Barangays",
+                        marker=dict(size=6, color="#64748b", opacity=0.6), text=d["Barangay"],
+                        hovertemplate="%{text}<extra></extra>"))
+                for level in ROAD_LEVELS:
+                    sub = vis[vis["Road_Priority"] == level]
+                    if sub.empty:
+                        continue
+                    lat, lon, hov = [], [], []
+                    for r in sub.itertuples():
+                        tip = f"<b>{r.Road_Name}</b><br>{r.Municipality}<br>Road priority: {level}<br>{r.Total_km} km"
+                        if r.Line != "OpenStreetMap line":
+                            tip += "<br><i>approximate line</i>"
+                        lon += [p[0] for p in r.path] + [None]
+                        lat += [p[1] for p in r.path] + [None]
+                        hov += [tip] * len(r.path) + [None]
+                    fig.add_trace(map_trace(
+                        lat=lat, lon=lon, mode="lines", name=f"{level} priority road" if level != "Not rated" else level,
+                        line=dict(width=4, color=ROAD_HEX[level]), text=hov, hoverinfo="text"))
+                if show_names and not vis.empty:
+                    mid = vis.drop_duplicates("Road_Name")
+                    pts = [p[len(p) // 2] for p in mid["path"]]
+                    fig.add_trace(map_trace(
+                        lat=[p[1] for p in pts], lon=[p[0] for p in pts], mode="text", text=mid["Road_Name"],
+                        textfont=dict(size=11, color="#0f172a"), showlegend=False, hoverinfo="skip"))
+                show_map(fig)
 
                 placed = road_status[road_status["Placed on map"] == "yes"]
                 st.caption(f"{len(placed)} of {len(road_status)} roads were placed on the map. Roads are found in "
