@@ -1,7 +1,8 @@
 streamlit>=1.50
-pandas>=2.0
+pydeck
+requests
+pandas
 numpy
 matplotlib>=3.9
-scikit-learn>=1.3
+scikit-learn
 openpyxl
-jinja2
