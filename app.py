@@ -53,7 +53,7 @@ st.markdown(
 # ----------------------------------------------------------------------------
 # Constants
 # ----------------------------------------------------------------------------
-DEFAULT_FILE = "Dataset_Final.xlsx"  # put the dataset next to app.py to load it automatically
+DEFAULT_FILES = ["Dataset_Final_1.xlsx", "Dataset_Final.xlsx"]  # first one found next to app.py is loaded automatically
 
 # The workbook has two side-by-side tables separated by an empty column:
 #   left  : one row per barangay
@@ -455,7 +455,8 @@ with st.sidebar:
 
 if uploaded is not None:
     file_bytes, file_name = uploaded.getvalue(), uploaded.name
-elif os.path.exists(DEFAULT_FILE):
+elif any(os.path.exists(f) for f in DEFAULT_FILES):
+    DEFAULT_FILE = next(f for f in DEFAULT_FILES if os.path.exists(f))
     with open(DEFAULT_FILE, "rb") as fh:
         file_bytes, file_name = fh.read(), DEFAULT_FILE
     st.sidebar.caption(f"Using bundled file: {DEFAULT_FILE}")
