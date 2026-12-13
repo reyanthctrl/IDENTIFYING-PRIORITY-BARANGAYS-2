@@ -1,6 +1,8 @@
 import os
 import re
 import io
+import json
+import difflib
 import unicodedata
 from functools import partial
 
@@ -8,6 +10,11 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import streamlit as st
+
+try:
+    import pydeck as pdk
+except ImportError:  # shown as a friendly message where the map is drawn
+    pdk = None
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.naive_bayes import GaussianNB
@@ -84,7 +91,7 @@ LEVEL_NUM = {"Low": 0, "Medium": 1, "High": 2}
 PRIORITY_ORDER = ["High Priority", "Medium Priority", "Low Priority"]
 PRIORITY_CODE = {"Low Priority": 0, "Medium Priority": 1, "High Priority": 2}
 CODE_PRIORITY = {v: k for k, v in PRIORITY_CODE.items()}
-PALETTE = {"High Priority": "#b91c1c", "Medium Priority": "#f59e0b", "Low Priority": "#16a34a"}
+PALETTE = {"High Priority": "#b91c1c", "Medium Priority": "#f97316", "Low Priority": "#16a34a"}
 
 # Need levels follow the rubric printed in the dataset
 def need_poverty(n):      return "High" if n >= 300 else ("Medium" if n >= 101 else "Low")
@@ -234,6 +241,238 @@ def link_roads_to_barangays(df, detail):
     return detail, agg
 
 
+# ----------------------------------------------------------------------------
+# Road geometry (OpenStreetMap) for the road map
+# ----------------------------------------------------------------------------
+# The workbook lists road NAMES but no coordinates, so the line of each road is looked up in
+# OpenStreetMap (Overpass API) once per municipality and saved to ROAD_GEOM_FILE. After the first
+# download the map works offline.
+ROAD_GEOM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "road_geometry_cache.json")
+OVERPASS_URLS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
+BBOX_PAD = 0.05          # degrees (~5.5 km) added around a municipality's barangays
+MAX_ROAD_DIST = 0.08     # degrees (~9 km): a matched road must lie this close to one of the municipality's barangays
+
+ROAD_LEVELS = ["High", "Medium", "Low", "Not rated"]
+ROAD_RGB = {"High": [220, 38, 38], "Medium": [249, 115, 22], "Low": [22, 163, 74], "Not rated": [148, 163, 184]}
+PRIORITY_RGB = {k: [int(v[i:i + 2], 16) for i in (1, 3, 5)] for k, v in PALETTE.items()}
+
+_TYPE_WORDS = {
+    "rd": "road", "road": "road", "st": "street", "str": "street", "street": "street",
+    "ave": "avenue", "av": "avenue", "avenue": "avenue", "blvd": "boulevard", "boulevard": "boulevard",
+    "hwy": "highway", "highway": "highway", "dr": "drive", "drive": "drive",
+}
+_DROP_WORDS = {"brgy", "barangay", "the", "of"}
+
+
+def road_name_parts(name):
+    """-> (frozenset of core words, frozenset of road types) e.g. 'Aguinaldo - Odiong Rd.' -> ({aguinaldo, odiong}, {road})."""
+    if not isinstance(name, str):
+        return frozenset(), frozenset()
+    text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    text = re.sub(r"\(.*?\)", " ", text)
+    core, types = set(), set()
+    for tok in re.findall(r"[a-z0-9]+", text):
+        if tok in _TYPE_WORDS:
+            types.add(_TYPE_WORDS[tok])
+        elif tok not in _DROP_WORDS:
+            core.add(tok)
+    return frozenset(core), frozenset(types)
+
+
+def _types_ok(a, b):
+    return not a or not b or bool(a & b)   # 'Aguinaldo Ave.' must not match 'Aguinaldo Street'
+
+
+def match_road_to_ways(road_name, index):
+    """Find OSM ways for one dataset road. index = {core_set: [(types, [paths])]}. -> (paths, how)."""
+    core, types = road_name_parts(road_name)
+    if not core:
+        return [], ""
+
+    def collect(keys):
+        out = []
+        for k in keys:
+            for t, paths in index[k]:
+                if _types_ok(types, t):
+                    out.extend(paths)
+        return out
+
+    paths = collect([core] if core in index else [])
+    if paths:
+        return paths, "name match"
+    if len(core) >= 2:      # partial: all words of one name appear in the other (needs 2+ words)
+        keys = [k for k in index if len(k) >= 2 and (core <= k or k <= core)]
+        paths = collect(keys)
+        if paths:
+            return paths, "partial name match"
+    lookup = {" ".join(sorted(k)): k for k in index}
+    close = difflib.get_close_matches(" ".join(sorted(core)), list(lookup), n=2, cutoff=0.9)
+    paths = collect([lookup[c] for c in close])
+    if paths:
+        return paths, "similar name"
+    return [], ""
+
+
+def fetch_osm_ways(bbox):
+    """All named highways inside bbox (south, west, north, east) -> list of {'n': name, 'g': [[lon, lat], ...]}."""
+    import requests
+    s, w, n, e = bbox
+    query = f'[out:json][timeout:120];way["highway"]["name"]({s:.5f},{w:.5f},{n:.5f},{e:.5f});out geom tags;'
+    last_err = None
+    for url in OVERPASS_URLS:
+        try:
+            resp = requests.post(url, data={"data": query}, timeout=(10, 150),
+                                 headers={"User-Agent": "barangay-priority-dashboard/1.0"})
+            if resp.status_code != 200:
+                last_err = f"{url} answered HTTP {resp.status_code}"
+                continue
+            elements = resp.json().get("elements", [])
+        except Exception as exc:  # network down, timeout, bad JSON ...
+            last_err = f"{url}: {exc}"
+            continue
+        ways = []
+        for el in elements:
+            geom = el.get("geometry")
+            tags = el.get("tags", {})
+            if el.get("type") != "way" or not geom or len(geom) < 2:
+                continue
+            path = [[round(p["lon"], 5), round(p["lat"], 5)] for p in geom]
+            names = {tags.get("name", "")}
+            for extra in ("alt_name", "old_name", "name:en"):
+                names.update(x.strip() for x in tags.get(extra, "").split(";"))
+            for nm in names:
+                if nm:
+                    ways.append({"n": nm, "g": path})
+        return ways
+    raise RuntimeError(last_err or "no Overpass server could be reached")
+
+
+@st.cache_resource
+def geometry_store():
+    """In-memory copy of the geometry cache file: {'rev': int, 'munis': {municipality: [ways]}}."""
+    store = {"rev": 0, "munis": {}}
+    try:
+        with open(ROAD_GEOM_FILE, "r", encoding="utf-8") as fh:
+            store["munis"] = json.load(fh).get("munis", {})
+    except (OSError, ValueError):
+        pass
+    return store
+
+
+def save_geometry_store(store):
+    try:
+        with open(ROAD_GEOM_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"munis": store["munis"]}, fh, separators=(",", ":"))
+    except OSError:
+        pass  # read-only hosting: the download stays in memory for this server session
+
+
+def municipality_bbox(frame, city):
+    sub = frame[frame["City"] == city].dropna(subset=["Latitude", "Longitude"])
+    if sub.empty:
+        return None
+    return (sub["Latitude"].min() - BBOX_PAD, sub["Longitude"].min() - BBOX_PAD,
+            sub["Latitude"].max() + BBOX_PAD, sub["Longitude"].max() + BBOX_PAD)
+
+
+@st.cache_data(show_spinner=False)
+def build_road_lines(rev, roads, brgys):
+    """Attach OSM geometry to every road. -> (segments table, per-road status table).
+
+    rev only exists so the cache refreshes after new geometry is downloaded.
+    """
+    store = geometry_store()
+    segments, status = [], []
+    for city, group in roads.groupby("Municipality"):
+        ways = store["munis"].get(city)
+        bx = brgys[brgys["City"] == city].dropna(subset=["Latitude", "Longitude"])
+        pts = bx[["Latitude", "Longitude"]].to_numpy()
+        index = {}
+        for w in ways or []:
+            core, types = road_name_parts(w["n"])
+            if core:
+                index.setdefault(core, []).append((types, [w["g"]]))
+        for _, road in group.iterrows():
+            paths, how = ([], "")
+            if ways:
+                paths, how = match_road_to_ways(road["Road_Name"], index)
+            if paths and len(pts):
+                near = []
+                for g in paths:
+                    arr = np.asarray(g)
+                    lat_c, lon_c = arr[:, 1].mean(), arr[:, 0].mean()
+                    if np.sqrt(((pts[:, 0] - lat_c) ** 2 + (pts[:, 1] - lon_c) ** 2)).min() <= MAX_ROAD_DIST:
+                        near.append(g)
+                paths = near
+                if not paths:
+                    how = ""
+            kind = "OpenStreetMap line"
+            if not paths:
+                # fallback: a road named after 2+ barangays is drawn as a straight line between them
+                linked = [b.strip() for b in str(road.get("Linked_Barangays", "")).split(",") if b.strip()]
+                coords = bx[bx["Barangay"].isin(linked)][["Longitude", "Latitude"]].to_numpy().tolist()
+                if len(coords) >= 2:
+                    paths, how, kind = [coords], "straight line between named barangays", "Approximate line"
+            status.append({
+                "Municipality": city, "Road name": road["Road_Name"], "Road priority": road["Road_Priority"],
+                "Total km": road["Total_km"],
+                "Placed on map": "yes" if paths else "no",
+                "Method": how if paths else ("no geometry downloaded" if not ways else "name not found in OpenStreetMap"),
+            })
+            for g in paths:
+                segments.append({
+                    "Municipality": city, "Road_Name": road["Road_Name"], "Road_Priority": road["Road_Priority"],
+                    "Total_km": float(road["Total_km"]), "Line": kind, "path": g,
+                    "color": ROAD_RGB.get(road["Road_Priority"], ROAD_RGB["Not rated"]),
+                })
+    return pd.DataFrame(segments), pd.DataFrame(status)
+
+
+def ensure_road_geometry(roads, brgys):
+    """Download missing municipalities from OpenStreetMap (once), with progress. Returns the store."""
+    store = geometry_store()
+    todo = [c for c in sorted(roads["Municipality"].unique()) if c not in store["munis"]]
+    if not todo or st.session_state.get("geom_failed"):
+        return store
+    bar = st.progress(0.0, text="Downloading road lines from OpenStreetMap (first time only)...")
+    failed = {}
+    for i, city in enumerate(todo):
+        bar.progress(i / len(todo), text=f"Downloading roads of {city} ({i + 1}/{len(todo)})...")
+        bbox = municipality_bbox(brgys, city)
+        if bbox is None:
+            continue
+        try:
+            store["munis"][city] = fetch_osm_ways(bbox)
+            store["rev"] += 1
+            save_geometry_store(store)
+        except Exception as exc:
+            failed[city] = str(exc)
+    bar.empty()
+    if failed:
+        st.session_state["geom_failed"] = failed
+    return store
+
+
+def priority_view_state(frame, city):
+    sub = frame if city == "All municipalities" else frame[frame["City"] == city]
+    sub = sub.dropna(subset=["Latitude", "Longitude"])
+    if sub.empty:
+        return pdk.ViewState(latitude=8.5, longitude=125.8, zoom=8)
+    if city == "All municipalities":
+        return pdk.ViewState(latitude=float(sub["Latitude"].mean()), longitude=float(sub["Longitude"].mean()), zoom=8.2)
+    return pdk.ViewState(latitude=float(sub["Latitude"].mean()), longitude=float(sub["Longitude"].mean()), zoom=10.6)
+
+
+def legend_html(items):
+    return " &nbsp; ".join(
+        f'<span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:{c};'
+        f'vertical-align:middle;margin-right:4px"></span>{t}' for t, c in items)
+
+
 @st.cache_data(show_spinner="Reading and cleaning dataset...")
 def load_and_clean(file_bytes: bytes, file_name: str):
     log = []
@@ -261,8 +500,9 @@ def load_and_clean(file_bytes: bytes, file_name: str):
             df[col] = df[col].replace("", np.nan)
 
     # Region / Province / City are only written on the first row of each group
+    n_filled = int(df.loc[df["Barangay"].notna(), ["Region", "Province", "City"]].isna().any(axis=1).sum())
     df[["Region", "Province", "City"]] = df[["Region", "Province", "City"]].ffill()
-    log.append(("Fill down Region / Province / City (merged-cell layout)", int(raw.iloc[:, :3].isna().any(axis=1).sum())))
+    log.append(("Fill down Region / Province / City (merged-cell layout)", n_filled))
 
     # the row under the headers holds the rubric text and has no barangay name
     before = len(df)
@@ -280,6 +520,12 @@ def load_and_clean(file_bytes: bytes, file_name: str):
     for col in ["Latitude", "Longitude", "Households", "Population", "Poverty_Count",
                 "Unemployment_Count", "Water_Access", "Internet_Access"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    # map needs valid coordinates (Philippines bounding box); keep the row for modelling either way
+    bad_xy = ~(df["Latitude"].between(4, 22) & df["Longitude"].between(116, 128))
+    if bad_xy.any():
+        df.loc[bad_xy, ["Latitude", "Longitude"]] = np.nan
+        log.append(("Missing / invalid coordinates (barangay not drawn on the map)", int(bad_xy.sum())))
 
     # a barangay with zero households AND zero population is a missing record, not a real zero
     empty = (df["Households"] == 0) & (df["Population"] == 0)
@@ -586,14 +832,104 @@ with tabs[0]:
     c5.metric("Low Priority", int(counts["Low Priority"]))
 
     st.markdown("### Priority Map")
-    shown = st.multiselect("Priority levels shown on map", PRIORITY_ORDER, default=PRIORITY_ORDER, key="map_filter")
-    map_df = df[df["Priority_Level"].isin(shown)].copy()
-    if map_df.empty:
-        st.info("Select at least one priority level.")
+    if pdk is None:
+        st.error("The map needs pydeck. Install it with:  pip install pydeck")
     else:
-        map_df["color"] = map_df["Priority_Level"].map(PALETTE)
-        st.map(map_df, latitude="Latitude", longitude="Longitude", color="color", size=250)
-        st.caption("Red = High, amber = Medium, green = Low priority.")
+        mc1, mc2 = st.columns([3, 2])
+        with mc1:
+            map_mode = st.radio("Map view", ["Priority level (barangay dots)", "Road map (road priority lines)"],
+                                horizontal=True, key="map_mode")
+        with mc2:
+            zoom_city = st.selectbox("Zoom to", ["All municipalities"] + sorted(df["City"].unique()), key="map_zoom")
+        view_state = priority_view_state(df, zoom_city)
+
+        if map_mode.startswith("Priority"):
+            # ---------- dots: one per barangay, red / orange / green ----------
+            shown = st.multiselect("Priority levels shown on map", PRIORITY_ORDER, default=PRIORITY_ORDER, key="map_filter")
+            map_df = df[df["Priority_Level"].isin(shown)].dropna(subset=["Latitude", "Longitude"]).copy()
+            if map_df.empty:
+                st.info("Select at least one priority level.")
+            else:
+                map_df["color"] = map_df["Priority_Level"].map(PRIORITY_RGB)
+                dots = pdk.Layer(
+                    "ScatterplotLayer", data=map_df[["Barangay", "City", "Priority_Level", "Predicted_Priority",
+                                                     "Latitude", "Longitude", "color"]],
+                    get_position=["Longitude", "Latitude"], get_fill_color="color",
+                    get_radius=500, radius_min_pixels=4, radius_max_pixels=12,
+                    stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1, pickable=True,
+                )
+                st.pydeck_chart(pdk.Deck(
+                    layers=[dots], initial_view_state=view_state, map_style="light", map_provider="carto",
+                    tooltip={"html": "<b>{Barangay}</b><br/>{City}<br/>Actual: {Priority_Level}<br/>"
+                                     "Predicted: {Predicted_Priority}"},
+                ), height=600)
+                st.markdown(legend_html([("High Priority", PALETTE["High Priority"]),
+                                         ("Medium Priority", PALETTE["Medium Priority"]),
+                                         ("Low Priority", PALETTE["Low Priority"])]), unsafe_allow_html=True)
+        elif not has_roads:
+            st.info("The uploaded file has no road table, so the road map is not available.")
+        else:
+            # ---------- lines: one per road, coloured by the road's own priority ----------
+            road_levels = st.multiselect("Road priority shown", ROAD_LEVELS, default=["High", "Medium", "Low"],
+                                         key="road_map_filter")
+            show_approx = st.checkbox("Also draw straight lines for roads not found in OpenStreetMap "
+                                      "(only roads named after two or more barangays)", value=False, key="road_approx")
+            show_dots = st.checkbox("Show barangay dots under the roads", value=False, key="road_dots")
+
+            if st.session_state.get("geom_failed"):
+                for city, msg in st.session_state["geom_failed"].items():
+                    st.warning(f"Could not download roads for {city}: {msg}")
+                if st.button("Retry download"):
+                    st.session_state["geom_failed"] = None
+                    st.rerun()
+            ensure_road_geometry(road_detail, df)
+            lines, road_status = build_road_lines(geometry_store()["rev"], road_detail, df)
+
+            if lines.empty:
+                st.info("No road lines are available yet. They are downloaded from OpenStreetMap the first time "
+                        "this view is opened, so the computer running the dashboard needs internet access once.")
+            else:
+                vis = lines[lines["Road_Priority"].isin(road_levels)]
+                if not show_approx:
+                    vis = vis[vis["Line"] == "OpenStreetMap line"]
+                if zoom_city != "All municipalities":
+                    vis = vis[vis["Municipality"] == zoom_city]
+                layers = []
+                if show_dots:
+                    d = df.dropna(subset=["Latitude", "Longitude"]).copy()
+                    d["color"] = d["Priority_Level"].map(PRIORITY_RGB)
+                    layers.append(pdk.Layer(
+                        "ScatterplotLayer", data=d[["Barangay", "City", "Priority_Level", "Latitude", "Longitude", "color"]],
+                        get_position=["Longitude", "Latitude"], get_fill_color="color", get_radius=300,
+                        radius_min_pixels=3, radius_max_pixels=7, opacity=0.55,
+                    ))
+                if vis.empty:
+                    st.info("No road lines match the current filters.")
+                else:
+                    layers.insert(0, pdk.Layer(
+                        "PathLayer", data=vis[["Municipality", "Road_Name", "Road_Priority", "Total_km", "Line", "path", "color"]],
+                        get_path="path", get_color="color", width_units="pixels", get_width=4,
+                        width_min_pixels=2, pickable=True, cap_rounded=True, joint_rounded=True,
+                    ))
+                st.pydeck_chart(pdk.Deck(
+                    layers=layers, initial_view_state=view_state, map_style="light", map_provider="carto",
+                    tooltip={"html": "<b>{Road_Name}</b><br/>{Municipality}<br/>Road priority: {Road_Priority}<br/>"
+                                     "{Total_km} km<br/><i>{Line}</i>"},
+                ), height=600)
+                st.markdown(legend_html([("High", "#dc2626"), ("Medium", "#f97316"), ("Low", "#16a34a"),
+                                         ("Not rated", "#94a3b8")]) + " &nbsp; (road priority from the dataset)",
+                            unsafe_allow_html=True)
+
+                placed = road_status[road_status["Placed on map"] == "yes"]
+                st.caption(f"{len(placed)} of {len(road_status)} roads were placed on the map. Roads are found in "
+                           "OpenStreetMap by their name, so roads with unusual spellings or that are not mapped there "
+                           "cannot be drawn.")
+                with st.expander("Road placement report (which roads are on the map and which are not)"):
+                    st.dataframe(road_status.sort_values(["Placed on map", "Municipality", "Road name"]),
+                                 width="stretch", hide_index=True)
+                    st.download_button("Download placement report as CSV",
+                                       data=road_status.to_csv(index=False).encode("utf-8"),
+                                       file_name="road_map_placement.csv", mime="text/csv")
 
     st.markdown("### Priority Distribution")
     colA, colB = st.columns(2)
