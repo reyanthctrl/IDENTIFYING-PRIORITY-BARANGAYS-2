@@ -1,8 +1,6 @@
 import os
 import re
 import io
-import json
-import difflib
 import unicodedata
 from functools import partial
 
@@ -10,11 +8,6 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import streamlit as st
-
-try:
-    import plotly.graph_objects as go
-except ImportError:  # shown as a friendly message where the map is drawn
-    go = None
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.naive_bayes import GaussianNB
@@ -63,32 +56,25 @@ st.markdown(
 DEFAULT_FILE = "Dataset_Final.xlsx"  # put the dataset next to app.py to load it automatically
 
 # The workbook has two side-by-side tables separated by an empty column:
-#   columns A-Q  : one row per barangay
-#   columns S-AF : one row per road (has a Road Name; Municipality is the only location)
-BRGY_COLS = [
-    "Region", "Province", "City", "Barangay", "PSGC_Code", "Latitude", "Longitude",
-    "Households", "Population", "Poverty_Count", "Unemployment_Count",
-    "Water_Access", "Internet_Access", "Health_Need", "School_Need", "Hazard", "Priority_Level",
-]
+#   left  : one row per barangay
+#   right : one row per road, starting at the column headed "Municipality"
+# Columns are found by their header text, so an extra or missing column does not shift the data.
+BRGY_KEYS = {  # internal name -> header keywords (first unused column to the left of the road table wins)
+    "Region": ["region"], "Province": ["province"], "City": ["city", "municipality"],
+    "Barangay": ["barangay"], "PSGC_Code": ["psgc"], "Latitude": ["latitude"], "Longitude": ["longitude"],
+    "Households": ["household"], "Population": ["popol", "population"],
+    "Poverty_Count": ["poverty"], "Unemployment_Count": ["unemploy"],
+    "Water_Access": ["water"], "Internet_Access": ["internet"],
+    "Priority_Level": ["priority"], "Health_Need": ["health"], "School_Need": ["school"],
+    "Road_Level": ["road level"], "Hazard": ["disaster", "hazard"],
+}
+OPTIONAL_BRGY = ["PSGC_Code", "Road_Level", "Hazard"]
 ROAD_COLS = [
     "Municipality", "Road_Name", "Year", "Total_km", "Fair", "Good", "Poor", "Bad",
     "Concrete", "Gravel", "Earth", "Paved", "Unpaved", "Road_Priority",
 ]
-OPTIONAL_COLS = {"Region", "Province", "PSGC_Code", "Hazard"}
-HEADER_ALIASES = {   # internal name -> accepted header texts (lower case)
-    "Region": ["region name", "region"], "Province": ["province name", "province"],
-    "City": ["city name", "city", "municipality name"], "Barangay": ["barangay name", "barangay"],
-    "PSGC_Code": ["psgc_code", "psgc code"], "Latitude": ["latitude"], "Longitude": ["longitude"],
-    "Households": ["# of total households", "households"], "Population": ["popolation", "population"],
-    "Poverty_Count": ["poverty_rate", "poverty_count"], "Unemployment_Count": ["unemployment_count"],
-    "Water_Access": ["access_to_water (%)", "access to water (%)"],
-    "Internet_Access": ["internet_access (%)", "internet access (%)"],
-    "Health_Need": ["health_facility_access"], "School_Need": ["school_access"],
-    "Hazard": ["disaster_risk_level"], "Priority_Level": ["priority_level"],
-}
 
-# Disaster_Risk_Level holds disaster NAMES. Each name is converted to High / Medium / Low
-# using the legend printed in the dataset (row under the headers).
+# Disaster names (when the dataset has them) are converted to High / Medium / Low
 HAZARD_KEYWORDS = {
     "High": ["earthquake", "ground rupture", "liquefaction", "volcanic", "lahar", "landslide",
              "flood", "typhoon", "tropical storm", "storm surge", "epidemic"],
@@ -102,7 +88,7 @@ LEVEL_NUM = {"Low": 0, "Medium": 1, "High": 2}
 PRIORITY_ORDER = ["High Priority", "Medium Priority", "Low Priority"]
 PRIORITY_CODE = {"Low Priority": 0, "Medium Priority": 1, "High Priority": 2}
 CODE_PRIORITY = {v: k for k, v in PRIORITY_CODE.items()}
-PALETTE = {"High Priority": "#b91c1c", "Medium Priority": "#f97316", "Low Priority": "#16a34a"}
+PALETTE = {"High Priority": "#b91c1c", "Medium Priority": "#f59e0b", "Low Priority": "#16a34a"}
 
 # Need levels follow the rubric printed in the dataset
 def need_poverty(n):      return "High" if n >= 300 else ("Medium" if n >= 101 else "Low")
@@ -182,12 +168,6 @@ def hazard_label(text):
     return t[:1].upper() + t[1:]
 
 
-def safe_mode(series, default):
-    """Most common value, or `default` when the column has no values at all."""
-    m = series.dropna().mode()
-    return m.iloc[0] if len(m) else default
-
-
 def first_word_level(v):
     if not isinstance(v, str):
         return np.nan
@@ -211,6 +191,23 @@ def normalize_priority(v):
     if v.startswith("low"):
         return "Low Priority"
     return np.nan
+
+
+def locate_columns(raw):
+    """Find each barangay column and the start of the road table by header text."""
+    heads = [str(c).strip().lower() for c in raw.columns]
+    road_start = next((i for i, h in enumerate(heads) if h == "municipality"), None)
+    limit = road_start if road_start is not None else len(heads)
+    found = {}
+    for name, keys in BRGY_KEYS.items():
+        for i in range(limit):
+            if i not in found.values() and any(k in heads[i] for k in keys):
+                found[name] = i
+                break
+    missing = [n for n in BRGY_KEYS if n not in found and n not in OPTIONAL_BRGY]
+    if missing:
+        raise ValueError("Could not find these columns in the header row: " + ", ".join(missing))
+    return found, road_start
 
 
 def link_roads_to_barangays(df, detail):
@@ -258,262 +255,6 @@ def link_roads_to_barangays(df, detail):
     return detail, agg
 
 
-# ----------------------------------------------------------------------------
-# Road geometry (OpenStreetMap) for the road map
-# ----------------------------------------------------------------------------
-# The workbook lists road NAMES but no coordinates, so the line of each road is looked up in
-# OpenStreetMap (Overpass API) once per municipality and saved to ROAD_GEOM_FILE. After the first
-# download the map works offline.
-ROAD_GEOM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "road_geometry_cache.json")
-OVERPASS_URLS = [
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-]
-BBOX_PAD = 0.05          # degrees (~5.5 km) added around a municipality's barangays
-MAX_ROAD_DIST = 0.08     # degrees (~9 km): a matched road must lie this close to one of the municipality's barangays
-
-ROAD_LEVELS = ["High", "Medium", "Low", "Not rated"]
-ROAD_RGB = {"High": [220, 38, 38], "Medium": [249, 115, 22], "Low": [22, 163, 74], "Not rated": [148, 163, 184]}
-ROAD_HEX = {"High": "#dc2626", "Medium": "#f97316", "Low": "#16a34a", "Not rated": "#94a3b8"}
-
-_TYPE_WORDS = {
-    "rd": "road", "road": "road", "st": "street", "str": "street", "street": "street",
-    "ave": "avenue", "av": "avenue", "avenue": "avenue", "blvd": "boulevard", "boulevard": "boulevard",
-    "hwy": "highway", "highway": "highway", "dr": "drive", "drive": "drive",
-}
-_DROP_WORDS = {"brgy", "barangay", "the", "of"}
-
-
-def road_name_parts(name):
-    """-> (frozenset of core words, frozenset of road types) e.g. 'Aguinaldo - Odiong Rd.' -> ({aguinaldo, odiong}, {road})."""
-    if not isinstance(name, str):
-        return frozenset(), frozenset()
-    text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
-    text = re.sub(r"\(.*?\)", " ", text)
-    core, types = set(), set()
-    for tok in re.findall(r"[a-z0-9]+", text):
-        if tok in _TYPE_WORDS:
-            types.add(_TYPE_WORDS[tok])
-        elif tok not in _DROP_WORDS:
-            core.add(tok)
-    return frozenset(core), frozenset(types)
-
-
-def _types_ok(a, b):
-    return not a or not b or bool(a & b)   # 'Aguinaldo Ave.' must not match 'Aguinaldo Street'
-
-
-def match_road_to_ways(road_name, index):
-    """Find OSM ways for one dataset road. index = {core_set: [(types, [paths])]}. -> (paths, how)."""
-    core, types = road_name_parts(road_name)
-    if not core:
-        return [], ""
-
-    def collect(keys):
-        out = []
-        for k in keys:
-            for t, paths in index[k]:
-                if _types_ok(types, t):
-                    out.extend(paths)
-        return out
-
-    paths = collect([core] if core in index else [])
-    if paths:
-        return paths, "name match"
-    if len(core) >= 2:      # partial: all words of one name appear in the other (needs 2+ words)
-        keys = [k for k in index if len(k) >= 2 and (core <= k or k <= core)]
-        paths = collect(keys)
-        if paths:
-            return paths, "partial name match"
-    lookup = {" ".join(sorted(k)): k for k in index}
-    close = difflib.get_close_matches(" ".join(sorted(core)), list(lookup), n=2, cutoff=0.9)
-    paths = collect([lookup[c] for c in close])
-    if paths:
-        return paths, "similar name"
-    return [], ""
-
-
-def fetch_osm_ways(bbox):
-    """All named highways inside bbox (south, west, north, east) -> list of {'n': name, 'g': [[lon, lat], ...]}."""
-    import requests
-    s, w, n, e = bbox
-    query = f'[out:json][timeout:120];way["highway"]["name"]({s:.5f},{w:.5f},{n:.5f},{e:.5f});out geom tags;'
-    last_err = None
-    for url in OVERPASS_URLS:
-        try:
-            resp = requests.post(url, data={"data": query}, timeout=(10, 150),
-                                 headers={"User-Agent": "barangay-priority-dashboard/1.0"})
-            if resp.status_code != 200:
-                last_err = f"{url} answered HTTP {resp.status_code}"
-                continue
-            elements = resp.json().get("elements", [])
-        except Exception as exc:  # network down, timeout, bad JSON ...
-            last_err = f"{url}: {exc}"
-            continue
-        ways = []
-        for el in elements:
-            geom = el.get("geometry")
-            tags = el.get("tags", {})
-            if el.get("type") != "way" or not geom or len(geom) < 2:
-                continue
-            path = [[round(p["lon"], 5), round(p["lat"], 5)] for p in geom]
-            names = {tags.get("name", "")}
-            for extra in ("alt_name", "old_name", "name:en"):
-                names.update(x.strip() for x in tags.get(extra, "").split(";"))
-            for nm in names:
-                if nm:
-                    ways.append({"n": nm, "g": path})
-        return ways
-    raise RuntimeError(last_err or "no Overpass server could be reached")
-
-
-@st.cache_resource
-def geometry_store():
-    """In-memory copy of the geometry cache file: {'rev': int, 'munis': {municipality: [ways]}}."""
-    store = {"rev": 0, "munis": {}}
-    try:
-        with open(ROAD_GEOM_FILE, "r", encoding="utf-8") as fh:
-            store["munis"] = json.load(fh).get("munis", {})
-    except (OSError, ValueError):
-        pass
-    return store
-
-
-def save_geometry_store(store):
-    try:
-        with open(ROAD_GEOM_FILE, "w", encoding="utf-8") as fh:
-            json.dump({"munis": store["munis"]}, fh, separators=(",", ":"))
-    except OSError:
-        pass  # read-only hosting: the download stays in memory for this server session
-
-
-def municipality_bbox(frame, city):
-    sub = frame[frame["City"] == city].dropna(subset=["Latitude", "Longitude"])
-    if sub.empty:
-        return None
-    return (sub["Latitude"].min() - BBOX_PAD, sub["Longitude"].min() - BBOX_PAD,
-            sub["Latitude"].max() + BBOX_PAD, sub["Longitude"].max() + BBOX_PAD)
-
-
-@st.cache_data(show_spinner=False)
-def build_road_lines(rev, roads, brgys):
-    """Attach OSM geometry to every road. -> (segments table, per-road status table).
-
-    rev only exists so the cache refreshes after new geometry is downloaded.
-    """
-    store = geometry_store()
-    segments, status = [], []
-    for city, group in roads.groupby("Municipality"):
-        ways = store["munis"].get(city)
-        bx = brgys[brgys["City"] == city].dropna(subset=["Latitude", "Longitude"])
-        pts = bx[["Latitude", "Longitude"]].to_numpy()
-        index = {}
-        for w in ways or []:
-            core, types = road_name_parts(w["n"])
-            if core:
-                index.setdefault(core, []).append((types, [w["g"]]))
-        for _, road in group.iterrows():
-            paths, how = ([], "")
-            if ways:
-                paths, how = match_road_to_ways(road["Road_Name"], index)
-            if paths and len(pts):
-                near = []
-                for g in paths:
-                    arr = np.asarray(g)
-                    lat_c, lon_c = arr[:, 1].mean(), arr[:, 0].mean()
-                    if np.sqrt(((pts[:, 0] - lat_c) ** 2 + (pts[:, 1] - lon_c) ** 2)).min() <= MAX_ROAD_DIST:
-                        near.append(g)
-                paths = near
-                if not paths:
-                    how = ""
-            kind = "OpenStreetMap line"
-            if not paths:
-                # fallback: a road named after 2+ barangays is drawn as a straight line between them
-                linked = [b.strip() for b in str(road.get("Linked_Barangays", "")).split(",") if b.strip()]
-                coords = bx[bx["Barangay"].isin(linked)][["Longitude", "Latitude"]].to_numpy().tolist()
-                if len(coords) >= 2:
-                    paths, how, kind = [coords], "straight line between named barangays", "Approximate line"
-            status.append({
-                "Municipality": city, "Road name": road["Road_Name"], "Road priority": road["Road_Priority"],
-                "Total km": road["Total_km"],
-                "Placed on map": "yes" if paths else "no",
-                "Method": how if paths else ("no geometry downloaded" if not ways else "name not found in OpenStreetMap"),
-            })
-            for g in paths:
-                segments.append({
-                    "Municipality": city, "Road_Name": road["Road_Name"], "Road_Priority": road["Road_Priority"],
-                    "Total_km": float(road["Total_km"]), "Line": kind, "path": g,
-                    "color": ROAD_RGB.get(road["Road_Priority"], ROAD_RGB["Not rated"]),
-                })
-    return pd.DataFrame(segments), pd.DataFrame(status)
-
-
-def ensure_road_geometry(roads, brgys):
-    """Download missing municipalities from OpenStreetMap (once), with progress. Returns the store."""
-    store = geometry_store()
-    todo = [c for c in sorted(roads["Municipality"].unique()) if c not in store["munis"]]
-    if not todo or st.session_state.get("geom_failed"):
-        return store
-    bar = st.progress(0.0, text="Downloading road lines from OpenStreetMap (first time only)...")
-    failed = {}
-    for i, city in enumerate(todo):
-        bar.progress(i / len(todo), text=f"Downloading roads of {city} ({i + 1}/{len(todo)})...")
-        bbox = municipality_bbox(brgys, city)
-        if bbox is None:
-            continue
-        try:
-            store["munis"][city] = fetch_osm_ways(bbox)
-            store["rev"] += 1
-            save_geometry_store(store)
-        except Exception as exc:
-            failed[city] = str(exc)
-    bar.empty()
-    if failed:
-        st.session_state["geom_failed"] = failed
-    return store
-
-
-def priority_view_state(frame, city):
-    """(lat, lon, zoom) that fits the barangays of the chosen municipality, or the whole province."""
-    sub = frame if city == "All municipalities" else frame[frame["City"] == city]
-    sub = sub.dropna(subset=["Latitude", "Longitude"])
-    if sub.empty:
-        return 8.5, 125.8, 8.0
-    span = max(sub["Latitude"].max() - sub["Latitude"].min(), sub["Longitude"].max() - sub["Longitude"].min(), 0.02)
-    zoom = float(np.clip(np.log2(394 / span), 6, 13))    # Plotly map zoom (512 px tiles)
-    return float(sub["Latitude"].mean()), float(sub["Longitude"].mean()), round(zoom, 1)
-
-
-def base_map(lat, lon, zoom):
-    """Plotly map figure on free OpenStreetMap-style tiles (no token needed). Works on old and new Plotly."""
-    fig = go.Figure()
-    layout = dict(style="carto-positron", center=dict(lat=lat, lon=lon), zoom=zoom)
-    fig.update_layout(
-        **({"map": layout} if hasattr(go, "Scattermap") else {"mapbox": layout}),
-        margin=dict(l=0, r=0, t=0, b=0), height=640, legend=dict(orientation="h", y=1.02, x=0),
-        hoverlabel=dict(font_size=13),
-    )
-    return fig
-
-
-def map_trace(**kw):
-    return (go.Scattermap if hasattr(go, "Scattermap") else go.Scattermapbox)(**kw)
-
-
-def show_map(fig):
-    try:
-        st.plotly_chart(fig, width="stretch")
-    except TypeError:               # older Streamlit
-        st.plotly_chart(fig, use_container_width=True)
-
-
-def legend_html(items):
-    return " &nbsp; ".join(
-        f'<span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:{c};'
-        f'vertical-align:middle;margin-right:4px"></span>{t}' for t, c in items)
-
-
 @st.cache_data(show_spinner="Reading and cleaning dataset...")
 def load_and_clean(file_bytes: bytes, file_name: str):
     log = []
@@ -523,29 +264,15 @@ def load_and_clean(file_bytes: bytes, file_name: str):
     else:
         raw = pd.read_excel(buf, sheet_name=0, header=0)
 
-    # Columns are found by their header text (first match wins), so the order in the workbook does not matter.
-    # Duplicate headers such as a second 'Priority_Level' or a copied 'Road level' column are ignored.
-    heads = [str(c).strip().lower() for c in raw.columns]
-    picked, missing = {}, []
-    for name, aliases in HEADER_ALIASES.items():
-        pos = next((heads.index(a) for a in aliases if a in heads), None)
-        if pos is None:
-            if name in OPTIONAL_COLS:
-                picked[name] = pd.Series(np.nan, index=raw.index)
-            else:
-                missing.append(f"{name} (looked for: {', '.join(aliases)})")
-        else:
-            picked[name] = raw.iloc[:, pos]
-    if missing:
-        raise ValueError("Column(s) not found in the first sheet: " + "; ".join(missing))
-    df = pd.DataFrame(picked)[BRGY_COLS].copy()
-
+    found, road_start = locate_columns(raw)
+    df = pd.DataFrame({name: raw.iloc[:, i] for name, i in found.items()})
+    for col in OPTIONAL_BRGY:
+        if col not in df:
+            df[col] = np.nan
     roads = None
-    if "municipality" in heads:
-        r0 = heads.index("municipality")
-        if raw.shape[1] >= r0 + len(ROAD_COLS):
-            roads = raw.iloc[:, r0:r0 + len(ROAD_COLS)].copy()
-            roads.columns = ROAD_COLS
+    if road_start is not None and raw.shape[1] >= road_start + len(ROAD_COLS):
+        roads = raw.iloc[:, road_start:road_start + len(ROAD_COLS)].copy()
+        roads.columns = ROAD_COLS
     n_raw = len(df)
 
     # text cleanup
@@ -555,24 +282,18 @@ def load_and_clean(file_bytes: bytes, file_name: str):
             df[col] = df[col].replace("", np.nan)
 
     # Region / Province / City are only written on the first row of each group
-    n_filled = int(df.loc[df["Barangay"].notna(), ["Region", "Province", "City"]].isna().any(axis=1).sum())
     df[["Region", "Province", "City"]] = df[["Region", "Province", "City"]].ffill()
-    log.append(("Fill down Region / Province / City (merged-cell layout)", n_filled))
+    log.append(("Fill down Region / Province / City (merged-cell layout)", int(raw.iloc[:, :3].isna().any(axis=1).sum())))
 
     # the row under the headers holds the rubric text and has no barangay name
     before = len(df)
     df = df[df["Barangay"].notna()].copy()
     log.append(("Drop legend / blank rows (no Barangay name)", before - len(df)))
-    if df.empty:
-        raise ValueError("No barangay names were found in column D. Check that the first sheet has the barangay "
-                         "table in columns A-Q with headers in row 1.")
 
     # priority label
     before = len(df)
     df["Priority_Level"] = df["Priority_Level"].map(normalize_priority)
     df = df.dropna(subset=["Priority_Level"])
-    if df.empty:
-        raise ValueError("Column Q (Priority_Level) has no readable High / Medium / Low values.")
     log.append(("Drop rows with missing / unreadable Priority_Level", before - len(df)))
     df = df.reset_index(drop=True)
 
@@ -580,12 +301,6 @@ def load_and_clean(file_bytes: bytes, file_name: str):
     for col in ["Latitude", "Longitude", "Households", "Population", "Poverty_Count",
                 "Unemployment_Count", "Water_Access", "Internet_Access"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    # map needs valid coordinates (Philippines bounding box); keep the row for modelling either way
-    bad_xy = ~(df["Latitude"].between(4, 22) & df["Longitude"].between(116, 128))
-    if bad_xy.any():
-        df.loc[bad_xy, ["Latitude", "Longitude"]] = np.nan
-        log.append(("Missing / invalid coordinates (barangay not drawn on the map)", int(bad_xy.sum())))
 
     # a barangay with zero households AND zero population is a missing record, not a real zero
     empty = (df["Households"] == 0) & (df["Population"] == 0)
@@ -618,23 +333,26 @@ def load_and_clean(file_bytes: bytes, file_name: str):
         df[col] = df[col].map(first_word_level)
         miss = int(df[col].isna().sum())
         if miss:
-            df[col] = df[col].fillna(safe_mode(df[col], "Medium"))
+            df[col] = df[col].fillna(df[col].mode().iloc[0])
             log.append((f"Mode imputation: {col}", miss))
 
-    # Disaster_Risk_Level contains disaster NAMES -> keep the name and convert it to Low/Medium/High
-    df["Hazard"] = df["Hazard"].map(hazard_label)
-    df["Hazard_Level"] = df["Hazard"].map(hazard_level)
+    # Barangay-level road level given in the dataset (Low / Medium / High / Not rated)
+    df["Road_Level"] = df["Road_Level"].map(first_word_level).fillna("Not rated")
+
+    # Disaster names -> keep the name and convert it to Low/Medium/High (only if the dataset has them)
     if df["Hazard"].notna().any():
+        df["Hazard"] = df["Hazard"].map(hazard_label)
+        df["Hazard_Level"] = df["Hazard"].map(hazard_level)
         unknown = df.loc[df["Hazard_Level"].isna(), "Hazard"].dropna().unique().tolist()
         miss = int(df["Hazard_Level"].isna().sum())
         if miss:
-            df["Hazard_Level"] = df["Hazard_Level"].fillna(safe_mode(df["Hazard_Level"], "Medium"))
+            df["Hazard_Level"] = df["Hazard_Level"].fillna(df["Hazard_Level"].mode().iloc[0])
             log.append((f"Mode imputation: Hazard_Level (names not in legend: {', '.join(map(str, unknown)) or 'blank'})", miss))
         df["Hazard"] = df["Hazard"].fillna("Unspecified")
         log.append(("Convert disaster names to High/Medium/Low using the dataset legend", len(df)))
     else:
-        df["Hazard"] = "Not in dataset"
-        log.append(("No Disaster_Risk_Level column: hazard is left out of the model and charts", 0))
+        df = df.drop(columns=["Hazard"])
+        log.append(("No disaster / hazard column in this file: hazard is left out of the analysis", 0))
 
     # derived columns used for display and the rubric-based need levels
     df["Poverty_Pct"] = (df["Poverty_Count"] / df["Population"] * 100).round(1)
@@ -650,6 +368,7 @@ def load_and_clean(file_bytes: bytes, file_name: str):
     df["Road_Source"] = "No road data"
     df["Brgy_Roads"] = 0
     df["Brgy_Road_km"] = 0.0
+    df["Road_Names"] = ""
     for col in ROAD_FEATURES:
         df[col] = np.nan
 
@@ -675,6 +394,14 @@ def load_and_clean(file_bytes: bytes, file_name: str):
         n_linked = int((detail["Linked_Barangays"] != "").sum())
         log.append(("Roads linked to a barangay through the barangay name in the Road Name", f"{n_linked} / {len(detail)}"))
         road_detail = detail.reset_index(drop=True)
+
+        # road names per barangay, for the registry
+        names = {}
+        for r in road_detail.itertuples():
+            if r.Linked_Barangays:
+                for b in r.Linked_Barangays.split(", "):
+                    names.setdefault((str(r.Municipality).lower(), b), []).append(r.Road_Name)
+        df["Road_Names"] = ["; ".join(names.get((str(c).lower(), b), [])) for c, b in zip(df["City"], df["Barangay"])]
 
         muni = detail.groupby("Municipality").agg(
             Roads=("Road_Name", "count"), Total_km=("Total_km", "sum"),
@@ -747,7 +474,7 @@ if len(df) < 30 or df["Priority_Level"].nunique() < 2:
     st.stop()
 
 has_roads = not muni.empty
-HAS_HAZARD = bool(df["Hazard_Level"].notna().any())
+has_hazard = "Hazard_Level" in df.columns
 
 # ----------------------------------------------------------------------------
 # Sidebar controls
@@ -759,7 +486,8 @@ with st.sidebar:
         help="Roads are matched to a barangay when the road name contains the barangay name; otherwise the "
              "municipality average is used, and barangays with no road data get the median. Off by default.",
     )
-    features = [f for f in BASE_FEATURES if HAS_HAZARD or f != "Hazard_Level"] + (ROAD_FEATURES if use_roads else [])
+    base_features = [f for f in BASE_FEATURES if has_hazard or f != "Hazard_Level"]
+    features = base_features + (ROAD_FEATURES if use_roads else [])
     k_features = st.slider("Retained features (k)", 3, len(features), min(8, len(features)))
 
 # ----------------------------------------------------------------------------
@@ -842,16 +570,17 @@ rf_importance, mi_all, y_te = out["rf_imp"], out["mi"], out["y_te"]
 df["Predicted_Priority"] = [CODE_PRIORITY[c] for c in out["cv_pred"]]
 
 # primary service gap: the dimension where the barangay ranks worst relative to all others
-severity = pd.DataFrame({
+sev = {
     "Poverty": df["Poverty_Count"].rank(pct=True),
     "Unemployment": df["Unemployment_Count"].rank(pct=True),
     "Water": 1 - df["Water_Access"].rank(pct=True),
     "Internet": 1 - df["Internet_Access"].rank(pct=True),
     "Health": df["Health_Need"].map(LEVEL_NUM).rank(pct=True),
     "School": df["School_Need"].map(LEVEL_NUM).rank(pct=True),
-    **({"Hazard": df["Hazard_Level"].map(LEVEL_NUM).rank(pct=True)} if HAS_HAZARD else {}),
-})
-df["Primary_Gap"] = severity.idxmax(axis=1)
+}
+if has_hazard:
+    sev["Hazard"] = df["Hazard_Level"].map(LEVEL_NUM).rank(pct=True)
+df["Primary_Gap"] = pd.DataFrame(sev).idxmax(axis=1)
 
 
 def show(fig):
@@ -897,126 +626,27 @@ with tabs[0]:
     c5.metric("Low Priority", int(counts["Low Priority"]))
 
     st.markdown("### Priority Map")
-    if go is None:
-        st.error("The map needs Plotly. Install it with:  pip install plotly")
+    shown = st.multiselect("Priority levels shown on map", PRIORITY_ORDER, default=PRIORITY_ORDER, key="map_filter")
+    map_df = df[df["Priority_Level"].isin(shown)].copy()
+    if map_df.empty:
+        st.info("Select at least one priority level.")
     else:
-        mc1, mc2 = st.columns([3, 2])
-        with mc1:
-            map_mode = st.radio("Map view", ["Priority level (barangay dots)", "Road map (road priority lines)"],
-                                horizontal=True, key="map_mode")
-        with mc2:
-            zoom_city = st.selectbox("Zoom to", ["All municipalities"] + sorted(df["City"].unique()), key="map_zoom")
-        v_lat, v_lon, v_zoom = priority_view_state(df, zoom_city)
-
-        if map_mode.startswith("Priority"):
-            # ---------- dots: one per barangay, red / orange / green ----------
-            shown = st.multiselect("Priority levels shown on map", PRIORITY_ORDER, default=PRIORITY_ORDER, key="map_filter")
-            map_df = df[df["Priority_Level"].isin(shown)].dropna(subset=["Latitude", "Longitude"])
-            if map_df.empty:
-                st.info("Select at least one priority level.")
-            else:
-                fig = base_map(v_lat, v_lon, v_zoom)
-                for level in PRIORITY_ORDER:
-                    sub = map_df[map_df["Priority_Level"] == level]
-                    if sub.empty:
-                        continue
-                    fig.add_trace(map_trace(
-                        lat=sub["Latitude"], lon=sub["Longitude"], mode="markers", name=level,
-                        marker=dict(size=11, color=PALETTE[level], opacity=0.9),
-                        customdata=np.stack([sub["Barangay"], sub["City"], sub["Priority_Level"],
-                                             sub["Predicted_Priority"]], axis=-1),
-                        hovertemplate="<b>%{customdata[0]}</b><br>%{customdata[1]}<br>Actual: %{customdata[2]}"
-                                      "<br>Predicted: %{customdata[3]}<extra></extra>",
-                    ))
-                show_map(fig)
-        elif not has_roads:
-            st.info("The uploaded file has no road table, so the road map is not available.")
-        else:
-            # ---------- lines: one per road, coloured by the road's own priority ----------
-            road_levels = st.multiselect("Road priority shown", ROAD_LEVELS, default=["High", "Medium", "Low"],
-                                         key="road_map_filter")
-            oc1, oc2, oc3 = st.columns(3)
-            with oc1:
-                show_names = st.checkbox("Show road names on the map", value=True, key="road_names")
-            with oc2:
-                show_dots = st.checkbox("Show barangay dots", value=False, key="road_dots")
-            with oc3:
-                show_approx = st.checkbox("Straight lines for roads not found in OpenStreetMap", value=False,
-                                          key="road_approx", help="Only for roads named after two or more barangays.")
-
-            if st.session_state.get("geom_failed"):
-                for city, msg in st.session_state["geom_failed"].items():
-                    st.warning(f"Could not download roads for {city}: {msg}")
-                if st.button("Retry download"):
-                    st.session_state["geom_failed"] = None
-                    st.rerun()
-            ensure_road_geometry(road_detail, df)
-            lines, road_status = build_road_lines(geometry_store()["rev"], road_detail, df)
-
-            if lines.empty or not (lines["Line"] == "OpenStreetMap line").any():
-                st.warning("No road lines could be placed yet. The road shapes are downloaded from OpenStreetMap "
-                           "the first time this view opens, so the computer running Streamlit needs internet access. "
-                           "Fix the connection and press 'Retry download'.")
-            if not lines.empty:
-                vis = lines[lines["Road_Priority"].isin(road_levels)]
-                if not show_approx:
-                    vis = vis[vis["Line"] == "OpenStreetMap line"]
-                if zoom_city != "All municipalities":
-                    vis = vis[vis["Municipality"] == zoom_city]
-
-                fig = base_map(v_lat, v_lon, v_zoom)
-                if show_dots:
-                    d = df.dropna(subset=["Latitude", "Longitude"])
-                    fig.add_trace(map_trace(
-                        lat=d["Latitude"], lon=d["Longitude"], mode="markers", name="Barangays",
-                        marker=dict(size=6, color="#64748b", opacity=0.6), text=d["Barangay"],
-                        hovertemplate="%{text}<extra></extra>"))
-                for level in ROAD_LEVELS:
-                    sub = vis[vis["Road_Priority"] == level]
-                    if sub.empty:
-                        continue
-                    lat, lon, hov = [], [], []
-                    for r in sub.itertuples():
-                        tip = f"<b>{r.Road_Name}</b><br>{r.Municipality}<br>Road priority: {level}<br>{r.Total_km} km"
-                        if r.Line != "OpenStreetMap line":
-                            tip += "<br><i>approximate line</i>"
-                        lon += [p[0] for p in r.path] + [None]
-                        lat += [p[1] for p in r.path] + [None]
-                        hov += [tip] * len(r.path) + [None]
-                    fig.add_trace(map_trace(
-                        lat=lat, lon=lon, mode="lines", name=f"{level} priority road" if level != "Not rated" else level,
-                        line=dict(width=4, color=ROAD_HEX[level]), text=hov, hoverinfo="text"))
-                if show_names and not vis.empty:
-                    mid = vis.drop_duplicates("Road_Name")
-                    pts = [p[len(p) // 2] for p in mid["path"]]
-                    fig.add_trace(map_trace(
-                        lat=[p[1] for p in pts], lon=[p[0] for p in pts], mode="text", text=mid["Road_Name"],
-                        textfont=dict(size=11, color="#0f172a"), showlegend=False, hoverinfo="skip"))
-                show_map(fig)
-
-                placed = road_status[road_status["Placed on map"] == "yes"]
-                st.caption(f"{len(placed)} of {len(road_status)} roads were placed on the map. Roads are found in "
-                           "OpenStreetMap by their name, so roads with unusual spellings or that are not mapped there "
-                           "cannot be drawn.")
-                with st.expander("Road placement report (which roads are on the map and which are not)"):
-                    st.dataframe(road_status.sort_values(["Placed on map", "Municipality", "Road name"]),
-                                 width="stretch", hide_index=True)
-                    st.download_button("Download placement report as CSV",
-                                       data=road_status.to_csv(index=False).encode("utf-8"),
-                                       file_name="road_map_placement.csv", mime="text/csv")
+        map_df["color"] = map_df["Priority_Level"].map(PALETTE)
+        st.map(map_df, latitude="Latitude", longitude="Longitude", color="color", size=250)
+        st.caption("Red = High, amber = Medium, green = Low priority.")
 
     st.markdown("### Priority Distribution")
     colA, colB = st.columns(2)
     with colA:
-        bd_labels = {
-            "City": "Municipality",
+        bd_labels = {"City": "Municipality"}
+        if has_hazard:
+            bd_labels.update({"Hazard": "Disaster name", "Hazard_Level": "Hazard level"})
+        bd_labels.update({
             "Health_Need": "Health facility need", "School_Need": "School access need",
             "Poverty_Need": "Poverty need", "Unemployment_Need": "Unemployment need",
             "Water_Need": "Water need", "Internet_Need": "Internet need",
-            "Road_Source": "Road data source",
-        }
-        if HAS_HAZARD:
-            bd_labels.update({"Hazard": "Disaster name", "Hazard_Level": "Hazard level"})
+            "Road_Level": "Road level (dataset)", "Road_Source": "Road data source",
+        })
         breakdown = st.selectbox("Barangay count breakdown by:", list(bd_labels), format_func=bd_labels.get)
         ct = pd.crosstab(df[breakdown], df["Priority_Level"])
         ct = ct.reindex(columns=[c for c in PRIORITY_ORDER if c in ct.columns], fill_value=0)
@@ -1062,9 +692,10 @@ with tabs[0]:
 # ---------------------------- Need indicators -------------------------------
 with tabs[1]:
     st.markdown("### Share of Barangays with High Need, by Municipality")
+    need_cols = {k: v for k, v in NEED_COLS.items() if has_hazard or k != "Hazard"}
     high_share = pd.DataFrame({
         label: df.groupby("City")[col].apply(lambda s: (s == "High").mean() * 100)
-        for label, col in NEED_COLS.items() if HAS_HAZARD or label != "Hazard"
+        for label, col in need_cols.items()
     })
     high_share = high_share.loc[high_share.mean(axis=1).sort_values(ascending=False).index]
 
@@ -1083,8 +714,8 @@ with tabs[1]:
     plt.tight_layout()
     show(fig)
     st.caption("High need follows the dataset rubric: 300+ poor residents, 100+ unemployed residents, "
-               "water access below 73%, internet below 20%, High health/school need, High hazard level "
-               "(earthquake, flood, flash flood, landslide, typhoon, etc.).")
+               "water access below 73%, internet below 20%, High health/school need"
+               + (", High hazard level (earthquake, flood, landslide, typhoon, etc.)." if has_hazard else "."))
 
     st.markdown("### Indicator Distribution by Priority Level")
     dist_var = st.selectbox("Indicator:", list(num_labels), format_func=num_labels.get, key="dist_var")
@@ -1110,7 +741,8 @@ with tabs[1]:
     show(fig)
 
     st.markdown("### Categorical Needs vs Priority")
-    cat_choice = st.radio("Need dimension:", ["Health_Need", "School_Need"] + (["Hazard_Level"] if HAS_HAZARD else []), horizontal=True,
+    cat_options = ["Health_Need", "School_Need"] + (["Hazard_Level"] if has_hazard else [])
+    cat_choice = st.radio("Need dimension:", cat_options, horizontal=True,
                           format_func=lambda c: FRIENDLY[c])
     cat_ct = pd.crosstab(df[cat_choice], df["Priority_Level"]).reindex(["High", "Medium", "Low"])
     cat_ct = cat_ct.reindex(columns=PRIORITY_ORDER, fill_value=0).fillna(0).astype(int)
@@ -1118,7 +750,7 @@ with tabs[1]:
     st.write("Health, school and hazard columns are need levels: **High means the greatest need** "
              "(no nearby facility, or most severe hazard).")
 
-    if HAS_HAZARD:
+    if has_hazard:
         st.markdown("### Disaster Names, Hazard Level and Priority")
         haz = (df.groupby(["Hazard", "Hazard_Level"]).agg(
                     Barangays=("Barangay", "count"),
@@ -1322,18 +954,20 @@ with tabs[5]:
 # ---------------------------- Registry --------------------------------------
 with tabs[6]:
     st.markdown("### Barangay Priority Registry")
-    registry = df[[
-        "City", "Barangay", "Priority_Level", "Predicted_Priority", "Population", "Poverty_Count",
-        "Unemployment_Count", "Water_Access", "Internet_Access", "Health_Need", "School_Need",
-        ] + (["Hazard", "Hazard_Level"] if HAS_HAZARD else []) + [
-        "Brgy_Roads", "Brgy_Road_km", "Road_Poor_Bad_Pct", "Road_Source", "Primary_Gap",
-    ]].rename(columns={
+    reg_cols = ["City", "Barangay", "Priority_Level", "Predicted_Priority", "Population", "Poverty_Count",
+                "Unemployment_Count", "Water_Access", "Internet_Access", "Health_Need", "School_Need"]
+    if has_hazard:
+        reg_cols += ["Hazard", "Hazard_Level"]
+    reg_cols += ["Road_Level", "Road_Names", "Brgy_Roads", "Brgy_Road_km", "Road_Poor_Bad_Pct",
+                 "Road_Source", "Primary_Gap"]
+    registry = df[reg_cols].rename(columns={
         "City": "Municipality", "Priority_Level": "Actual Priority",
         "Predicted_Priority": "Predicted Priority (cross-validated)",
         "Poverty_Count": "Poor Residents", "Unemployment_Count": "Unemployed Residents",
         "Water_Access": "Water Access (%)", "Internet_Access": "Internet Access (%)",
         "Health_Need": "Health Need", "School_Need": "School Need",
         "Hazard": "Disaster", "Hazard_Level": "Hazard Level",
+        "Road_Level": "Road Level", "Road_Names": "Road Names",
         "Brgy_Roads": "Roads Named After Barangay", "Brgy_Road_km": "Those Roads (km)",
         "Road_Poor_Bad_Pct": "Roads Poor/Bad (%)", "Road_Source": "Road Data Source",
         "Primary_Gap": "Primary Gap",
@@ -1365,6 +999,82 @@ with tabs[6]:
     st.write(f"Showing {len(view)} barangays, of which {int((view['Actual Priority'] == 'High Priority').sum())} "
              f"are High Priority. Predictions come from 5-fold cross-validation, so each barangay was "
              f"predicted by a model that did not train on it.")
+
+    # ------------------------- Road dashboard ---------------------------------
+    st.markdown("---")
+    st.markdown("### Road Dashboard")
+    if not has_roads:
+        st.info("The dataset has no road table, so there is no road data to show.")
+    else:
+        st.caption("Follows the filters above. With a priority or barangay-name filter, only roads whose name "
+                   "points to one of the barangays shown in the registry are listed.")
+
+        prio_of = {(str(c).lower(), b): p for c, b, p in zip(df["City"], df["Barangay"], df["Priority_Level"])}
+        rd = road_detail.copy()
+        rd["Barangay (priority)"] = [
+            ", ".join(f"{b} ({prio_of.get((str(m).lower(), b), 'n/a').replace(' Priority', '')})"
+                      for b in s.split(", ")) if s else "Municipal level"
+            for m, s in zip(rd["Municipality"], rd["Linked_Barangays"])
+        ]
+
+        if city_filter != "All":
+            rd = rd[rd["Municipality"] == city_filter]
+        if pri_filter != "All" or name_filter:
+            shown_keys = {(str(m).lower(), b) for m, b in zip(view["Municipality"], view["Barangay"])}
+            rd = rd[[any((str(m).lower(), b) in shown_keys for b in s.split(", ") if b)
+                     for m, s in zip(rd["Municipality"], rd["Linked_Barangays"])]]
+
+        rc1, rc2 = st.columns(2)
+        with rc1:
+            only_named = st.checkbox("Only roads named after a barangay", value=False, key="reg_road_linked")
+        with rc2:
+            reg_road_search = st.text_input("Search road name", key="reg_road_search")
+        if only_named:
+            rd = rd[rd["Linked_Barangays"] != ""]
+        if reg_road_search:
+            rd = rd[rd["Road_Name"].str.contains(reg_road_search, case=False, na=False, regex=False)]
+
+        if rd.empty:
+            st.info("No roads match the current filters.")
+        else:
+            rated = float(rd[["Good", "Fair", "Poor", "Bad"]].sum().sum())
+            surf_km = float(rd[["Concrete", "Gravel", "Earth"]].sum().sum())
+            pb = (rd["Poor"].sum() + rd["Bad"].sum()) / rated * 100 if rated > 0 else np.nan
+            unp = (rd["Gravel"].sum() + rd["Earth"].sum()) / surf_km * 100 if surf_km > 0 else np.nan
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Roads", len(rd))
+            m2.metric("Total length (km)", f"{rd['Total_km'].sum():,.1f}")
+            m3.metric("Poor/Bad (% of rated km)", "n/a" if pd.isna(pb) else f"{pb:.1f}%")
+            m4.metric("Unpaved (% of km)", "n/a" if pd.isna(unp) else f"{unp:.1f}%")
+            m5.metric("Named after a barangay", int((rd["Linked_Barangays"] != "").sum()))
+
+            grp = "Municipality" if city_filter == "All" else "Road_Name"
+            cond = rd.groupby(grp)[["Good", "Fair", "Poor", "Bad"]].sum()
+            cond = cond.loc[cond.sum(axis=1).sort_values(ascending=False).index].head(15)
+            fig, ax = plt.subplots(figsize=(9, 3.8))
+            cond.plot(kind="bar", stacked=True, ax=ax, color=["#16a34a", "#84cc16", "#f59e0b", "#b91c1c"])
+            ax.set_ylabel("Kilometres")
+            ax.set_xlabel("")
+            ax.set_title("Road condition (km)" + ("" if grp == "Municipality" else " - 15 longest roads"), fontsize=10)
+            ax.legend(frameon=False)
+            plt.xticks(rotation=60, ha="right", fontsize=8)
+            clean_axes(ax)
+            plt.tight_layout()
+            show(fig)
+
+            rd["Rated_km"] = rd[["Good", "Fair", "Poor", "Bad"]].sum(axis=1)
+            rd["Surface_km"] = rd[["Concrete", "Gravel", "Earth"]].sum(axis=1)
+            rd["Poor/Bad (%)"] = np.where(rd["Rated_km"] > 0,
+                                          (rd["Poor"] + rd["Bad"]) / rd["Rated_km"].replace(0, np.nan) * 100, np.nan)
+            rd["Unpaved (%)"] = np.where(rd["Surface_km"] > 0,
+                                         (rd["Gravel"] + rd["Earth"]) / rd["Surface_km"].replace(0, np.nan) * 100, np.nan)
+            road_view = rd[["Municipality", "Road_Name", "Barangay (priority)", "Total_km", "Good", "Fair", "Poor",
+                            "Bad", "Concrete", "Gravel", "Earth", "Poor/Bad (%)", "Unpaved (%)", "Road_Priority"]].rename(
+                columns={"Road_Name": "Road name", "Total_km": "Total km", "Road_Priority": "Road priority"})
+            road_view[["Poor/Bad (%)", "Unpaved (%)"]] = road_view[["Poor/Bad (%)", "Unpaved (%)"]].round(1)
+            st.dataframe(road_view.sort_values(["Municipality", "Road name"]), width="stretch", hide_index=True)
+            st.download_button("Download road data as CSV", data=road_view.to_csv(index=False).encode("utf-8"),
+                               file_name="registry_road_data.csv", mime="text/csv")
 
 # ---------------------------- Policy recommendations ------------------------
 with tabs[7]:
@@ -1408,9 +1118,11 @@ with tabs[7]:
         with st.expander("What each gap means and the suggested response"):
             st.table(pd.DataFrame({"Gap": list(GAP_ACTIONS), "Suggested response": list(GAP_ACTIONS.values())}))
 
-        detail = hp[["City", "Barangay", "Primary_Gap", "Poverty_Count", "Unemployment_Count",
-                     "Water_Access", "Internet_Access", "Health_Need", "School_Need"]
-                    + (["Hazard"] if HAS_HAZARD else [])].rename(columns={
+        detail_cols = ["City", "Barangay", "Primary_Gap", "Poverty_Count", "Unemployment_Count",
+                       "Water_Access", "Internet_Access", "Health_Need", "School_Need"]
+        if has_hazard:
+            detail_cols.append("Hazard")
+        detail = hp[detail_cols].rename(columns={
             "City": "Municipality", "Primary_Gap": "Primary Gap", "Poverty_Count": "Poor Residents",
             "Unemployment_Count": "Unemployed Residents", "Water_Access": "Water Access (%)",
             "Internet_Access": "Internet Access (%)", "Health_Need": "Health Need", "School_Need": "School Need",
@@ -1428,10 +1140,11 @@ with tabs[8]:
     log_df["Rows affected"] = log_df["Rows affected"].astype(str)
     st.dataframe(log_df, width="stretch", hide_index=True)
     st.write(
-        "Poverty in the source file is stored as a **count of poor residents** (despite the column name "
-        "`poverty_rate`), and Unemployment as a count of unemployed residents. The dashboard keeps them as counts, "
-        "matching the dataset rubric, and also shows them as a percentage of population. Health, school and hazard "
-        "columns are need levels where High means greatest need. `Disaster_Risk_Level` holds disaster names, which "
-        "are converted to High / Medium / Low with the legend. Roads are matched to barangays by the barangay name "
-        "inside the Road Name."
+        "Columns are located by their header text, so the barangay table and the road table are read correctly "
+        "even if columns are added or moved. Poverty in the source file is stored as a **count of poor residents** "
+        "(despite the column name `poverty_rate`), and Unemployment as a count of unemployed residents. The "
+        "dashboard keeps them as counts, matching the dataset rubric, and also shows them as a percentage of "
+        "population. Health and school columns are need levels where High means greatest need. If the file has a "
+        "disaster / hazard column, its names are converted to High / Medium / Low with the legend. Roads are "
+        "matched to barangays by the barangay name inside the Road Name."
     )
