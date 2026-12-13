@@ -958,8 +958,7 @@ with tabs[6]:
                 "Unemployment_Count", "Water_Access", "Internet_Access", "Health_Need", "School_Need"]
     if has_hazard:
         reg_cols += ["Hazard", "Hazard_Level"]
-    reg_cols += ["Road_Level", "Road_Names", "Brgy_Roads", "Brgy_Road_km", "Road_Poor_Bad_Pct",
-                 "Road_Source", "Primary_Gap"]
+    reg_cols += ["Road_Level", "Primary_Gap"]
     registry = df[reg_cols].rename(columns={
         "City": "Municipality", "Priority_Level": "Actual Priority",
         "Predicted_Priority": "Predicted Priority (cross-validated)",
@@ -967,10 +966,7 @@ with tabs[6]:
         "Water_Access": "Water Access (%)", "Internet_Access": "Internet Access (%)",
         "Health_Need": "Health Need", "School_Need": "School Need",
         "Hazard": "Disaster", "Hazard_Level": "Hazard Level",
-        "Road_Level": "Road Level", "Road_Names": "Road Names",
-        "Brgy_Roads": "Roads Named After Barangay", "Brgy_Road_km": "Those Roads (km)",
-        "Road_Poor_Bad_Pct": "Roads Poor/Bad (%)", "Road_Source": "Road Data Source",
-        "Primary_Gap": "Primary Gap",
+        "Road_Level": "Road Level", "Primary_Gap": "Primary Gap",
     })
 
     colA, colB, colC = st.columns(3)
