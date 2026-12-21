@@ -809,78 +809,26 @@ with tabs[0]:
 # ---------------------------- Barangay profile -------------------------------
 with tabs[1]:
     st.markdown("### Barangay Profile")
-    pc1, pc2 = st.columns(2)
-    with pc1:
-        p_city = st.selectbox("Municipality", sorted(df["City"].unique()), key="prof_city")
-    with pc2:
-        p_brgy = st.selectbox("Barangay", sorted(df.loc[df["City"] == p_city, "Barangay"]), key="prof_brgy")
-    row = df[(df["City"] == p_city) & (df["Barangay"] == p_brgy)].iloc[0]
-
-    st.markdown(f"## Barangay {p_brgy}, {p_city}")
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Actual priority", row["Priority_Level"].replace(" Priority", ""))
-    m2.metric("Predicted priority", row["Predicted_Priority"].replace(" Priority", ""))
-    m3.metric("Population", f"{int(row['Population']):,}")
-    m4.metric("Households", f"{int(row['Households']):,}")
-    m5.metric("Primary gap", row["Primary_Gap"])
-
-    st.write(f"**{row['Barangay']}**, {row['City']}, {row['Province']}, {row['Region']}"
-             + (f" (PSGC {int(row['PSGC_Code'])})" if pd.notna(row["PSGC_Code"]) else ""))
-
-    spec = [
-        ("Poor residents", "Poverty_Count", "Poverty_Need", True, "{:.0f}"),
-        ("Unemployed residents", "Unemployment_Count", "Unemployment_Need", True, "{:.0f}"),
-        ("Water access (%)", "Water_Access", "Water_Need", False, "{:.1f}"),
-        ("Internet access (%)", "Internet_Access", "Internet_Need", False, "{:.1f}"),
-        ("Distance to nearest BHS/RHU (km)", "Health_Km", "Health_Need", True, "{:.1f}"),
-        ("Health travel time (min)", "Health_Min", "Health_Need", True, "{:.0f}"),
-        ("Distance to nearest high school (km)", "School_Km", "School_Need", True, "{:.1f}"),
-        ("School travel time (min)", "School_Min", "School_Need", True, "{:.0f}"),
-    ]
-    prof_rows = []
-    city_df = df[df["City"] == p_city]
-    for label, col, need_col, higher_worse, fmt in spec:
-        val = row[col]
-        rank = int((df[col] > val).sum() + 1) if higher_worse else int((df[col] < val).sum() + 1)
-        prof_rows.append({
-            "Indicator": label, "Value": fmt.format(val), "Need level": row[need_col],
-            f"{p_city} average": fmt.format(city_df[col].mean()),
-            "All-barangay average": fmt.format(df[col].mean()),
-            "Rank (1 = worst)": f"{rank} of {len(df)}",
-        })
-    prof_rows.append({
-        "Indicator": f"Disaster: {row['Hazard']}", "Value": row["Hazard"], "Need level": row["Hazard_Level"],
-        f"{p_city} average": "", "All-barangay average": "", "Rank (1 = worst)": "",
-    })
-    st.dataframe(pd.DataFrame(prof_rows), width="stretch", hide_index=True)
-    st.write(f"High-need dimensions: **{row['High_Needs'] or 'none'}** ({int(row['High_Need_Count'])} of 7).")
-
-    st.markdown("#### Roads named after this barangay")
-    if has_roads:
-        mine = road_detail[(road_detail["Municipality"] == p_city) & road_detail["Linked_Barangays"].map(
-            lambda s: p_brgy in s.split(", ") if s else False)]
-        if mine.empty:
-            st.write(f"No road name contains this barangay's name. Road data source: **{row['Road_Source']}**; "
-                     f"municipal road level: **{row['Road_Level']}**.")
-        else:
-            st.dataframe(mine[["Road_Name", "Total_km", "Good", "Fair", "Poor", "Bad", "Concrete", "Gravel",
-                               "Earth", "Road_Level"]].rename(columns={"Road_Name": "Road name",
-                                                                      "Total_km": "Total km",
-                                                                      "Road_Level": "Road level"}),
-                         width="stretch", hide_index=True)
-    else:
-        st.write("No road table in the dataset.")
-
-    st.markdown(f"#### Barangays in {p_city}")
-    peers = city_df.sort_values("Barangay")[["Barangay", "Priority_Level", "Population", "Households",
-                                             "High_Need_Count", "Primary_Gap"]]
-    peers = peers.rename(columns={"Priority_Level": "Priority", "High_Need_Count": "High needs",
-                                  "Primary_Gap": "Primary gap"})
-    st.dataframe(peers.style.apply(
-        lambda r: ["background-color: #dbeafe" if r["Barangay"] == p_brgy else ""] * len(r), axis=1),
-        width="stretch", hide_index=True, column_config={"Population": st.column_config.NumberColumn(format="%d"),
-                                                         "Households": st.column_config.NumberColumn(format="%d")})
-    st.caption("The selected barangay is highlighted.")
+    st.write(f"Profile of all **{len(df)} barangays** in {df['City'].nunique()} municipalities.")
+    cols = {"City": "Municipality", "Barangay": "Barangay", "Priority_Level": "Actual priority",
+            "Predicted_Priority": "Predicted priority", "Population": "Population", "Households": "Households",
+            "Poverty_Count": "Poor residents", "Unemployment_Count": "Unemployed residents",
+            "Water_Access": "Water access (%)", "Internet_Access": "Internet access (%)",
+            "Health_Km": "Health facility (km)", "Health_Min": "Health travel (min)",
+            "School_Km": "High school (km)", "School_Min": "School travel (min)",
+            "Hazard": "Disaster", "Hazard_Level": "Hazard level",
+            "High_Need_Count": "High needs (of 7)", "Primary_Gap": "Primary gap"}
+    profiles = df.sort_values(["City", "Barangay"])[list(cols)].rename(columns=cols)
+    whole = ["Population", "Households", "Poor residents", "Unemployed residents",
+             "Health travel (min)", "School travel (min)"]
+    one_dec = ["Water access (%)", "Internet access (%)", "Health facility (km)", "High school (km)"]
+    st.dataframe(
+        profiles, width="stretch", hide_index=True, height=600,
+        column_config={**{c: st.column_config.NumberColumn(format="%d") for c in whole},
+                       **{c: st.column_config.NumberColumn(format="%.1f") for c in one_dec}})
+    st.caption("Click a column name to sort, or use the search icon at the top of the table to find a barangay.")
+    st.download_button("Download barangay profiles as CSV", data=profiles.to_csv(index=False).encode("utf-8"),
+                       file_name="barangay_profiles.csv", mime="text/csv", key="dl_profiles")
 
 # ---------------------------- Need indicators -------------------------------
 with tabs[2]:
