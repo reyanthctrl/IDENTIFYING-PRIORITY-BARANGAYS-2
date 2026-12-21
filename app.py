@@ -816,6 +816,7 @@ with tabs[1]:
         p_brgy = st.selectbox("Barangay", sorted(df.loc[df["City"] == p_city, "Barangay"]), key="prof_brgy")
     row = df[(df["City"] == p_city) & (df["Barangay"] == p_brgy)].iloc[0]
 
+    st.markdown(f"## Barangay {p_brgy}, {p_city}")
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Actual priority", row["Priority_Level"].replace(" Priority", ""))
     m2.metric("Predicted priority", row["Predicted_Priority"].replace(" Priority", ""))
@@ -854,27 +855,32 @@ with tabs[1]:
     st.dataframe(pd.DataFrame(prof_rows), width="stretch", hide_index=True)
     st.write(f"High-need dimensions: **{row['High_Needs'] or 'none'}** ({int(row['High_Need_Count'])} of 7).")
 
-    pl, pr = st.columns(2)
-    with pl:
-        st.markdown("#### Location")
-        if pd.notna(row["Latitude"]) and pd.notna(row["Longitude"]):
-            st.map(pd.DataFrame({"lat": [row["Latitude"]], "lon": [row["Longitude"]]}), size=250)
-    with pr:
-        st.markdown("#### Roads named after this barangay")
-        if has_roads:
-            mine = road_detail[(road_detail["Municipality"] == p_city) & road_detail["Linked_Barangays"].map(
-                lambda s: p_brgy in s.split(", ") if s else False)]
-            if mine.empty:
-                st.write(f"No road name contains this barangay's name. Road data source: **{row['Road_Source']}**; "
-                         f"municipal road level: **{row['Road_Level']}**.")
-            else:
-                st.dataframe(mine[["Road_Name", "Total_km", "Good", "Fair", "Poor", "Bad", "Concrete", "Gravel",
-                                   "Earth", "Road_Level"]].rename(columns={"Road_Name": "Road name",
-                                                                          "Total_km": "Total km",
-                                                                          "Road_Level": "Road level"}),
-                             width="stretch", hide_index=True)
+    st.markdown("#### Roads named after this barangay")
+    if has_roads:
+        mine = road_detail[(road_detail["Municipality"] == p_city) & road_detail["Linked_Barangays"].map(
+            lambda s: p_brgy in s.split(", ") if s else False)]
+        if mine.empty:
+            st.write(f"No road name contains this barangay's name. Road data source: **{row['Road_Source']}**; "
+                     f"municipal road level: **{row['Road_Level']}**.")
         else:
-            st.write("No road table in the dataset.")
+            st.dataframe(mine[["Road_Name", "Total_km", "Good", "Fair", "Poor", "Bad", "Concrete", "Gravel",
+                               "Earth", "Road_Level"]].rename(columns={"Road_Name": "Road name",
+                                                                      "Total_km": "Total km",
+                                                                      "Road_Level": "Road level"}),
+                         width="stretch", hide_index=True)
+    else:
+        st.write("No road table in the dataset.")
+
+    st.markdown(f"#### Barangays in {p_city}")
+    peers = city_df.sort_values("Barangay")[["Barangay", "Priority_Level", "Population", "Households",
+                                             "High_Need_Count", "Primary_Gap"]]
+    peers = peers.rename(columns={"Priority_Level": "Priority", "High_Need_Count": "High needs",
+                                  "Primary_Gap": "Primary gap"})
+    st.dataframe(peers.style.apply(
+        lambda r: ["background-color: #dbeafe" if r["Barangay"] == p_brgy else ""] * len(r), axis=1),
+        width="stretch", hide_index=True, column_config={"Population": st.column_config.NumberColumn(format="%d"),
+                                                         "Households": st.column_config.NumberColumn(format="%d")})
+    st.caption("The selected barangay is highlighted.")
 
 # ---------------------------- Need indicators -------------------------------
 with tabs[2]:
