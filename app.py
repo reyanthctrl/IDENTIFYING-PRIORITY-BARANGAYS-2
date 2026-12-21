@@ -1229,40 +1229,43 @@ with tabs[6]:
 # ---------------------------- Confusion matrix ------------------------------
 with tabs[7]:
     st.markdown("### Confusion Matrix")
-    cc1, cc2 = st.columns(2)
-    with cc1:
-        cm_model = st.selectbox("Select classifier to audit:", list(out["cms"].keys()), key="cm_select")
-    with cc2:
-        cm_basis = st.radio("Based on:", ["Test split", "Cross-validation (all barangays)"], horizontal=True, key="cm_basis")
-    cm = out["cms"][cm_model] if cm_basis == "Test split" else out["cms_cv"][cm_model]
+    cm_basis = st.radio("Based on:", ["Test split", "Cross-validation (all barangays)"], horizontal=True, key="cm_basis")
+    is_test = cm_basis == "Test split"
+    matrices = out["cms"] if is_test else out["cms_cv"]
+    st.caption("Accuracy here matches the " + ("Test Accuracy" if is_test else "CV Accuracy (all)")
+               + " column in Model Performance. Rows are actual levels, columns are predicted levels; "
+                 "the diagonal shows correct predictions.")
+
     labels = ["Low", "Medium", "High"]
-    c1, c2 = st.columns([1, 2])
-    with c1:
-        fig, ax = plt.subplots(figsize=(4, 3.5))
-        ax.imshow(cm, cmap="Blues")
-        ax.set_xticks(range(3))
-        ax.set_xticklabels(labels)
-        ax.set_yticks(range(3))
-        ax.set_yticklabels(labels)
-        ax.set_xlabel("Predicted")
-        ax.set_ylabel("Actual")
-        for i in range(3):
-            for j in range(3):
-                ax.text(j, i, int(cm[i, j]), ha="center", va="center",
-                        color="white" if cm[i, j] > cm.max() / 2 else "black")
-        plt.tight_layout()
-        show(fig)
-    with c2:
-        st.write("")
-        acc = np.trace(cm) / max(cm.sum(), 1)
-        high_total, high_correct = int(cm[2].sum()), int(cm[2, 2])
-        st.markdown(f"**Accuracy:** {acc:.3f}")
-        st.markdown(f"**High Priority recall:** {high_correct} of {high_total} actual High Priority barangays found")
-        st.write(
-            "Rows are the actual priority level and columns the predicted one. A high number in the bottom-right "
-            "cell means the model finds actual High Priority barangays without downgrading them to lower tiers, "
-            "which matters for making sure vulnerable communities are not missed."
-        )
+    summary_rows = []
+    grid = st.columns(2) + st.columns(2)
+    for holder, (name, cm) in zip(grid, matrices.items()):
+        acc = np.trace(cm) / cm.sum()
+        found = {lvl: f"{cm[i, i]} of {cm[i].sum()} ({cm[i, i] / cm[i].sum():.0%})" for i, lvl in enumerate(labels)}
+        summary_rows.append({"Model": name, "Accuracy": f"{acc:.3f}",
+                             "Correct predictions": f"{np.trace(cm)} of {cm.sum()}",
+                             "High found": found["High"], "Medium found": found["Medium"],
+                             "Low found": found["Low"]})
+        with holder:
+            fig, ax = plt.subplots(figsize=(5, 4))
+            pct = cm / cm.sum(axis=1, keepdims=True)
+            ax.imshow(pct, cmap="Blues", vmin=0, vmax=1)
+            ax.set_xticks(range(3), labels)
+            ax.set_yticks(range(3), labels)
+            ax.set_xlabel("Predicted priority")
+            ax.set_ylabel("Actual priority")
+            ax.set_title(f"{name}  |  Accuracy {acc:.3f}", fontsize=11)
+            for i in range(3):
+                for j in range(3):
+                    ax.text(j, i, f"{cm[i, j]}\n({pct[i, j]:.0%})", ha="center", va="center",
+                            color="white" if pct[i, j] > 0.5 else "black")
+            plt.tight_layout()
+            show(fig)
+
+    st.markdown("#### Summary by priority level")
+    st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+    st.write("Percentages in each matrix are shares of the actual level in that row. Check **Low found** as well "
+             "as accuracy: a model can score well overall while missing most Low Priority barangays.")
 
 # ---------------------------- Registry --------------------------------------
 with tabs[8]:
