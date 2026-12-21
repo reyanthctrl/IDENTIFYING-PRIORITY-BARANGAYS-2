@@ -592,11 +592,12 @@ def make_pipeline(estimator, k):
 
 
 def get_models():
+    # settings limit model complexity to reduce overfitting (chosen by 5-fold CV on the training split)
     return {
-        "Random Forest": RandomForestClassifier(n_estimators=300, class_weight="balanced", random_state=42),
-        "Decision Tree": DecisionTreeClassifier(class_weight="balanced", random_state=42),
+        "Random Forest": RandomForestClassifier(n_estimators=300, max_depth=3, min_samples_leaf=2, random_state=42),
+        "Decision Tree": DecisionTreeClassifier(max_depth=4, min_samples_leaf=5, random_state=42),
         "Gaussian Naive Bayes": GaussianNB(),
-        "Support Vector Machine": SVC(kernel="rbf", class_weight="balanced", random_state=42),
+        "Support Vector Machine": SVC(kernel="rbf", C=1, gamma="scale", random_state=42),
     }
 
 
