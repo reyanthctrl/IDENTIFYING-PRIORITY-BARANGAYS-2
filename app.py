@@ -43,7 +43,7 @@ h1, h2, h3 { color: #1e3a8a; }
 </style>
 """, unsafe_allow_html=True)
 
-st.title("Barangay Priority Dashboard")
+st.title("Barangay Priority Dashboard v2")
 st.markdown(
     '<div class="dashboard-subtitle">Classification-Based Techniques for Identifying Priority '
     'Barangays for Community Development &mdash; Agusan del Sur</div>',
@@ -602,7 +602,7 @@ def get_models():
 
 
 @st.cache_data(show_spinner="Training classifiers...")
-def run_models(X: pd.DataFrame, y: np.ndarray, k: int):
+def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v2"):
     X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 
