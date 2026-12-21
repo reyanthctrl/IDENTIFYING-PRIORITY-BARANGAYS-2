@@ -809,6 +809,75 @@ with tabs[0]:
 # ---------------------------- Barangay profile -------------------------------
 with tabs[1]:
     st.markdown("### Barangay Profile")
+    pc1, pc2 = st.columns(2)
+    with pc1:
+        p_city = st.selectbox("Municipality", sorted(df["City"].unique()), key="prof_city")
+    with pc2:
+        p_brgy = st.selectbox("Barangay", sorted(df.loc[df["City"] == p_city, "Barangay"]), key="prof_brgy")
+    row = df[(df["City"] == p_city) & (df["Barangay"] == p_brgy)].iloc[0]
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Actual priority", row["Priority_Level"].replace(" Priority", ""))
+    m2.metric("Predicted priority", row["Predicted_Priority"].replace(" Priority", ""))
+    m3.metric("Population", f"{int(row['Population']):,}")
+    m4.metric("Households", f"{int(row['Households']):,}")
+    m5.metric("Primary gap", row["Primary_Gap"])
+
+    st.write(f"**{row['Barangay']}**, {row['City']}, {row['Province']}, {row['Region']}"
+             + (f" (PSGC {int(row['PSGC_Code'])})" if pd.notna(row["PSGC_Code"]) else ""))
+
+    spec = [
+        ("Poor residents", "Poverty_Count", "Poverty_Need", True, "{:.0f}"),
+        ("Unemployed residents", "Unemployment_Count", "Unemployment_Need", True, "{:.0f}"),
+        ("Water access (%)", "Water_Access", "Water_Need", False, "{:.1f}"),
+        ("Internet access (%)", "Internet_Access", "Internet_Need", False, "{:.1f}"),
+        ("Distance to nearest BHS/RHU (km)", "Health_Km", "Health_Need", True, "{:.1f}"),
+        ("Health travel time (min)", "Health_Min", "Health_Need", True, "{:.0f}"),
+        ("Distance to nearest high school (km)", "School_Km", "School_Need", True, "{:.1f}"),
+        ("School travel time (min)", "School_Min", "School_Need", True, "{:.0f}"),
+    ]
+    prof_rows = []
+    city_df = df[df["City"] == p_city]
+    for label, col, need_col, higher_worse, fmt in spec:
+        val = row[col]
+        rank = int((df[col] > val).sum() + 1) if higher_worse else int((df[col] < val).sum() + 1)
+        prof_rows.append({
+            "Indicator": label, "Value": fmt.format(val), "Need level": row[need_col],
+            f"{p_city} average": fmt.format(city_df[col].mean()),
+            "All-barangay average": fmt.format(df[col].mean()),
+            "Rank (1 = worst)": f"{rank} of {len(df)}",
+        })
+    prof_rows.append({
+        "Indicator": f"Disaster: {row['Hazard']}", "Value": row["Hazard"], "Need level": row["Hazard_Level"],
+        f"{p_city} average": "", "All-barangay average": "", "Rank (1 = worst)": "",
+    })
+    st.dataframe(pd.DataFrame(prof_rows), width="stretch", hide_index=True)
+    st.write(f"High-need dimensions: **{row['High_Needs'] or 'none'}** ({int(row['High_Need_Count'])} of 7).")
+
+    pl, pr = st.columns(2)
+    with pl:
+        st.markdown("#### Location")
+        if pd.notna(row["Latitude"]) and pd.notna(row["Longitude"]):
+            st.map(pd.DataFrame({"lat": [row["Latitude"]], "lon": [row["Longitude"]]}), size=250)
+    with pr:
+        st.markdown("#### Roads named after this barangay")
+        if has_roads:
+            mine = road_detail[(road_detail["Municipality"] == p_city) & road_detail["Linked_Barangays"].map(
+                lambda s: p_brgy in s.split(", ") if s else False)]
+            if mine.empty:
+                st.write(f"No road name contains this barangay's name. Road data source: **{row['Road_Source']}**; "
+                         f"municipal road level: **{row['Road_Level']}**.")
+            else:
+                st.dataframe(mine[["Road_Name", "Total_km", "Good", "Fair", "Poor", "Bad", "Concrete", "Gravel",
+                                   "Earth", "Road_Level"]].rename(columns={"Road_Name": "Road name",
+                                                                          "Total_km": "Total km",
+                                                                          "Road_Level": "Road level"}),
+                             width="stretch", hide_index=True)
+        else:
+            st.write("No road table in the dataset.")
+
+    st.markdown("---")
+    st.markdown("### All Barangays (Ranked)")
     st.write(f"Profile of all **{len(df)} barangays** in {df['City'].nunique()} municipalities.")
     cols = {"City": "Municipality", "Barangay": "Barangay", "Priority_Level": "Actual priority",
             "Predicted_Priority": "Predicted priority", "Population": "Population", "Households": "Households",
