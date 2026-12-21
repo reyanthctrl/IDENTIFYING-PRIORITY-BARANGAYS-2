@@ -854,22 +854,6 @@ with tabs[1]:
     st.dataframe(pd.DataFrame(prof_rows), width="stretch", hide_index=True)
     st.write(f"High-need dimensions: **{row['High_Needs'] or 'none'}** ({int(row['High_Need_Count'])} of 7).")
 
-    st.markdown("#### Roads named after this barangay")
-    if has_roads:
-        mine = road_detail[(road_detail["Municipality"] == p_city) & road_detail["Linked_Barangays"].map(
-            lambda s: p_brgy in s.split(", ") if s else False)]
-        if mine.empty:
-            st.write(f"No road name contains this barangay's name. Road data source: **{row['Road_Source']}**; "
-                     f"municipal road level: **{row['Road_Level']}**.")
-        else:
-            st.dataframe(mine[["Road_Name", "Total_km", "Good", "Fair", "Poor", "Bad", "Concrete", "Gravel",
-                               "Earth", "Road_Level"]].rename(columns={"Road_Name": "Road name",
-                                                                      "Total_km": "Total km",
-                                                                      "Road_Level": "Road level"}),
-                         width="stretch", hide_index=True)
-    else:
-        st.write("No road table in the dataset.")
-
     st.markdown("---")
     st.markdown("### All Barangays (Ranked)")
     st.write(f"Profile of all **{len(df)} barangays** in {df['City'].nunique()} municipalities.")
