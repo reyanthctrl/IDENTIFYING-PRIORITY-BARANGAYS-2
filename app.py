@@ -714,43 +714,66 @@ with tabs[0]:
         st.caption("Red = High, amber = Medium, green = Low priority.")
 
     st.markdown("### Priority Distribution")
-    colA, colB = st.columns(2)
-    with colA:
-        bd_labels = {
-            "City": "Municipality", "Hazard": "Disaster name", "Hazard_Level": "Hazard level",
-            "Health_Need": "Health need", "School_Need": "School need",
-            "Poverty_Need": "Poverty need", "Unemployment_Need": "Unemployment need",
-            "Water_Need": "Water need", "Internet_Need": "Internet need",
-            "Road_Level": "Road level", "Road_Source": "Road data source",
-        }
-        breakdown = st.selectbox("Barangay count breakdown by:", list(bd_labels), format_func=bd_labels.get)
-        ct = pd.crosstab(df[breakdown], df["Priority_Level"])
-        ct = ct.reindex(columns=[c for c in PRIORITY_ORDER if c in ct.columns], fill_value=0)
-        fig, ax = plt.subplots(figsize=(8, 4.2))
-        ct.plot(kind="bar", stacked=True, ax=ax, color=[PALETTE[c] for c in ct.columns])
-        ax.set_ylabel("Barangay count")
-        ax.set_xlabel(bd_labels[breakdown])
-        ax.legend(title="Priority", frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
-        plt.xticks(rotation=60, ha="right", fontsize=8)
+    dist_view = st.radio("View by", ["Municipality", "Barangay"], horizontal=True, key="dist_view")
+    if dist_view == "Municipality":
+        colA, colB = st.columns(2)
+        with colA:
+            bd_labels = {
+                "City": "Municipality", "Hazard": "Disaster name", "Hazard_Level": "Hazard level",
+                "Health_Need": "Health need", "School_Need": "School need",
+                "Poverty_Need": "Poverty need", "Unemployment_Need": "Unemployment need",
+                "Water_Need": "Water need", "Internet_Need": "Internet need",
+                "Road_Level": "Road level", "Road_Source": "Road data source",
+            }
+            breakdown = st.selectbox("Barangay count breakdown by:", list(bd_labels), format_func=bd_labels.get)
+            ct = pd.crosstab(df[breakdown], df["Priority_Level"])
+            ct = ct.reindex(columns=[c for c in PRIORITY_ORDER if c in ct.columns], fill_value=0)
+            fig, ax = plt.subplots(figsize=(8, 4.2))
+            ct.plot(kind="bar", stacked=True, ax=ax, color=[PALETTE[c] for c in ct.columns])
+            ax.set_ylabel("Barangay count")
+            ax.set_xlabel(bd_labels[breakdown])
+            ax.legend(title="Priority", frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+            plt.xticks(rotation=60, ha="right", fontsize=8)
+            clean_axes(ax)
+            plt.tight_layout()
+            show(fig)
+
+        with colB:
+            ind = st.selectbox("Average indicator by municipality:", list(NUM_LABELS), format_func=NUM_LABELS.get)
+            line_df = df.groupby(["City", "Priority_Level"])[ind].mean().unstack()
+            line_df = line_df.reindex(columns=[c for c in PRIORITY_ORDER if c in line_df.columns])
+            fig2, ax2 = plt.subplots(figsize=(8, 4.2))
+            line_df.plot(kind="line", marker="o", ax=ax2, color=[PALETTE[c] for c in line_df.columns])
+            ax2.set_xticks(range(len(line_df.index)))
+            ax2.set_xticklabels(line_df.index, rotation=60, ha="right", fontsize=8)
+            ax2.set_ylabel(f"Average {NUM_LABELS[ind].lower()}")
+            ax2.set_xlabel("Municipality")
+            ax2.legend(title="Priority", frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+            clean_axes(ax2)
+            plt.tight_layout()
+            show(fig2)
+            st.caption("Gaps in a line mean that municipality has no barangay at that priority level.")
+    else:
+        d1, d2 = st.columns(2)
+        with d1:
+            d_city = st.selectbox("Municipality", sorted(df["City"].unique()), key="dist_city")
+        with d2:
+            d_ind = st.selectbox("Indicator", list(NUM_LABELS), format_func=NUM_LABELS.get, key="dist_brgy_ind")
+        sub = df[df["City"] == d_city].sort_values(d_ind)
+        for holder, level in zip(st.columns(3), PRIORITY_ORDER):
+            holder.metric(level, int((sub["Priority_Level"] == level).sum()))
+
+        fig, ax = plt.subplots(figsize=(10, max(3.5, 0.28 * len(sub) + 1)))
+        bars = ax.barh(sub["Barangay"], sub[d_ind], color=sub["Priority_Level"].map(PALETTE).tolist())
+        ax.bar_label(bars, fmt="%.1f", padding=3, fontsize=8)
+        ax.set_xlabel(NUM_LABELS[d_ind])
+        ax.set_title(f"Barangays of {d_city}, colored by priority level", fontsize=11)
+        ax.tick_params(axis="y", labelsize=8)
+        ax.margins(x=0.1)
         clean_axes(ax)
         plt.tight_layout()
         show(fig)
-
-    with colB:
-        ind = st.selectbox("Average indicator by municipality:", list(NUM_LABELS), format_func=NUM_LABELS.get)
-        line_df = df.groupby(["City", "Priority_Level"])[ind].mean().unstack()
-        line_df = line_df.reindex(columns=[c for c in PRIORITY_ORDER if c in line_df.columns])
-        fig2, ax2 = plt.subplots(figsize=(8, 4.2))
-        line_df.plot(kind="line", marker="o", ax=ax2, color=[PALETTE[c] for c in line_df.columns])
-        ax2.set_xticks(range(len(line_df.index)))
-        ax2.set_xticklabels(line_df.index, rotation=60, ha="right", fontsize=8)
-        ax2.set_ylabel(f"Average {NUM_LABELS[ind].lower()}")
-        ax2.set_xlabel("Municipality")
-        ax2.legend(title="Priority", frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
-        clean_axes(ax2)
-        plt.tight_layout()
-        show(fig2)
-        st.caption("Gaps in a line mean that municipality has no barangay at that priority level.")
+        st.caption("Red = High, amber = Medium, green = Low priority.")
 
     st.write(
         f"Across the {len(df)} evaluated barangays, {int(counts['High Priority'])} "
