@@ -855,33 +855,35 @@ with tabs[1]:
     st.write(f"High-need dimensions: **{row['High_Needs'] or 'none'}** ({int(row['High_Need_Count'])} of 7).")
 
     st.markdown("---")
-    st.markdown("### All Barangays (Ranked)")
-    st.write(f"Profile of all **{len(df)} barangays** in {df['City'].nunique()} municipalities.")
-    cols = {"City": "Municipality", "Barangay": "Barangay", "Priority_Level": "Actual priority",
-            "Predicted_Priority": "Predicted priority", "Population": "Population", "Households": "Households",
-            "Poverty_Count": "Poor residents", "Unemployment_Count": "Unemployed residents",
-            "Water_Access": "Water access (%)", "Internet_Access": "Internet access (%)",
-            "Health_Km": "Health facility (km)", "Health_Min": "Health travel (min)",
-            "School_Km": "High school (km)", "School_Min": "School travel (min)",
-            "Hazard": "Disaster", "Hazard_Level": "Hazard level",
-            "High_Need_Count": "High needs (of 7)", "Primary_Gap": "Primary gap"}
-    # Rank 1 = most urgent: priority level, then number of High needs, then population
-    ranked = df.assign(_p=df["Priority_Level"].map(PRIORITY_CODE)).sort_values(
-        ["_p", "High_Need_Count", "Population", "City", "Barangay"], ascending=[False, False, False, True, True])
-    profiles = ranked[list(cols)].rename(columns=cols)
-    profiles.insert(0, "Rank", range(1, len(profiles) + 1))
-    whole = ["Population", "Households", "Poor residents", "Unemployed residents",
-             "Health travel (min)", "School travel (min)"]
-    one_dec = ["Water access (%)", "Internet access (%)", "Health facility (km)", "High school (km)"]
-    st.dataframe(
-        profiles, width="stretch", hide_index=True, height=600,
-        column_config={**{c: st.column_config.NumberColumn(format="%d") for c in whole},
-                       **{c: st.column_config.NumberColumn(format="%.1f") for c in one_dec}})
-    st.caption("Rank 1 is the most urgent. Barangays are ranked by actual priority level, then by number of "
-               "High needs, then by population (larger first).")
-    st.caption("Click a column name to sort, or use the search icon at the top of the table to find a barangay.")
-    st.download_button("Download barangay profiles as CSV", data=profiles.to_csv(index=False).encode("utf-8"),
-                       file_name="barangay_profiles.csv", mime="text/csv", key="dl_profiles")
+    st.markdown("### All Barangays by Classification")
+    classes = {
+        "Poverty": ("Poverty_Count", "Poverty_Need", True, "%.0f", "Poor residents"),
+        "Unemployment": ("Unemployment_Count", "Unemployment_Need", True, "%.0f", "Unemployed residents"),
+        "Water": ("Water_Access", "Water_Need", False, "%.1f", "Water access (%)"),
+        "Internet": ("Internet_Access", "Internet_Need", False, "%.1f", "Internet access (%)"),
+        "Health": ("Health_Km", "Health_Need", True, "%.1f", "Distance to health facility (km)"),
+        "School": ("School_Km", "School_Need", True, "%.1f", "Distance to high school (km)"),
+        "Disaster risk": ("Hazard", "Hazard_Level", True, None, "Disaster"),
+    }
+    choice = st.radio("Classification", list(classes), horizontal=True, key="class_choice")
+    col, level_col, higher_worse, fmt, value_label = classes[choice]
+
+    if fmt:
+        rank = df[col].rank(method="min", ascending=not higher_worse)
+    else:
+        rank = df[level_col].map(LEVEL_NUM).rank(method="min", ascending=False)
+    result = pd.DataFrame({"Barangay": df["Barangay"], "Municipality": df["City"],
+                           value_label: df[col], "Level": df[level_col]})
+    settings = {}
+    if fmt:
+        result["All-barangay average"] = df[col].mean()
+        settings = {c: st.column_config.NumberColumn(format=fmt) for c in (value_label, "All-barangay average")}
+    result["Rank (1 = worst)"] = rank.astype(int)
+    result = result.sort_values(["Rank (1 = worst)", "Municipality", "Barangay"])
+    st.dataframe(result, width="stretch", hide_index=True, height=600, column_config=settings)
+    st.caption("Barangays with the same value share the same rank. Disaster risk is ranked by its level only.")
+    st.download_button("Download this table as CSV", data=result.to_csv(index=False).encode("utf-8"),
+                       file_name="barangay_classification.csv", mime="text/csv", key="dl_class")
 
 # ---------------------------- Need indicators -------------------------------
 with tabs[2]:
