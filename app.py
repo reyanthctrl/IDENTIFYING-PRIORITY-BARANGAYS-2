@@ -694,6 +694,7 @@ tabs = st.tabs([
 
 # ---------------------------- Overview ---------------------------------------
 with tabs[0]:
+    st.info('**How to use:** Choose which priority levels appear on the map. In Priority Distribution, switch View by between Municipality and Barangay.\n\n**What you learn:** How many barangays are High, Medium or Low priority, where they are, and how towns compare.')
     counts = df["Priority_Level"].value_counts().reindex(PRIORITY_ORDER, fill_value=0)
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("Barangays evaluated", len(df))
@@ -808,6 +809,7 @@ with tabs[0]:
 
 # ---------------------------- Barangay profile -------------------------------
 with tabs[1]:
+    st.info("**How to use:** Pick a municipality and barangay at the top. Below, use the Classification switch to rank all barangays by one need.\n\n**What you learn:** One barangay's situation and which barangays are worst off for each need.")
     st.markdown("### Barangay Profile")
     pc1, pc2 = st.columns(2)
     with pc1:
@@ -887,6 +889,7 @@ with tabs[1]:
 
 # ---------------------------- Need indicators -------------------------------
 with tabs[2]:
+    st.info('**How to use:** Switch View by between All barangays, Municipality and Barangay.\n\n**What you learn:** Which needs are most common and where help is needed most.')
     st.markdown("### Community Need Indicators")
     need_view = st.radio("View by", ["All barangays", "Municipality", "Barangay"], horizontal=True, key="need_view")
     dims = {"Poverty": "Poverty", "Unemployment": "Unemployment", "Water": "Water supply",
@@ -1045,6 +1048,7 @@ with tabs[2]:
 
 # ---------------------------- Health & school access ------------------------
 with tabs[3]:
+    st.info('**How to use:** Use Rank by to choose health facility or high school, and move the slider to list more or fewer barangays.\n\n**What you learn:** Which barangays are farthest from these services.')
     st.markdown("### Distance and Travel Time to Health Facilities and High Schools")
     a1, a2, a3, a4, a5 = st.columns(5)
     a1.metric("Avg km to BHS/RHU", f"{df['Health_Km'].mean():.1f}")
@@ -1098,6 +1102,7 @@ with tabs[3]:
 
 # ---------------------------- Road network ----------------------------------
 with tabs[4]:
+    st.info('**How to use:** Filter the road list by municipality or road level, or type a road name. You can download the list.\n\n**What you learn:** How long the roads are, their condition and whether they are concrete, gravel or earth.')
     st.markdown("### Road Network")
     if not has_roads:
         st.info("The uploaded file has no road table, so this tab is empty.")
@@ -1190,6 +1195,7 @@ with tabs[4]:
 
 # ---------------------------- Model performance -----------------------------
 with tabs[5]:
+    st.info('**How to use:** No switch on this page. Model settings in the left sidebar change the results.\n\n**What you learn:** How accurate each model is. Higher is better (1.0 is perfect). Test accuracy is measured on barangays the model did not learn from.')
     st.markdown("### Algorithm Performance Metrics")
     st.caption(f"{out['n_train']} barangays for training, {out['n_test']} held out for testing. Feature scaling and "
                f"selection are fit on the training split only. 'CV' columns use 5-fold cross-validation over all "
@@ -1225,6 +1231,7 @@ with tabs[5]:
 
 # ---------------------------- Feature importance ----------------------------
 with tabs[6]:
+    st.info('**How to use:** Use the Retained features slider in the left sidebar to change how many details the models use.\n\n**What you learn:** Which information matters most for priority level. Longer bars mean more influence.')
     st.markdown("### Feature Importance Analysis")
     mi_sorted = mi_all.sort_values(ascending=False)
     mi_plot = mi_sorted.head(k_features).sort_values()
@@ -1260,6 +1267,7 @@ with tabs[6]:
 
 # ---------------------------- Confusion matrix ------------------------------
 with tabs[7]:
+    st.info('**How to use:** Switch Based on between Test split and Cross-validation.\n\n**What you learn:** Where each model is right or wrong. Numbers on the diagonal are correct predictions.')
     st.markdown("### Confusion Matrix")
     cm_basis = st.radio("Based on:", ["Test split", "Cross-validation (all barangays)"], horizontal=True, key="cm_basis")
     is_test = cm_basis == "Test split"
@@ -1301,6 +1309,7 @@ with tabs[7]:
 
 # ---------------------------- Registry --------------------------------------
 with tabs[8]:
+    st.info("**How to use:** Filter by municipality or priority, or search a barangay name. You can download the list.\n\n**What you learn:** Each barangay's actual and predicted priority, plus related road data.")
     st.markdown("### Barangay Priority Registry")
     reg_cols = ["City", "Barangay", "Priority_Level", "Predicted_Priority", "Population", "Households",
                 "Poverty_Count", "Unemployment_Count", "Water_Access", "Internet_Access",
@@ -1425,6 +1434,7 @@ with tabs[8]:
 
 # ---------------------------- Policy recommendations ------------------------
 with tabs[9]:
+    st.info('**How to use:** Switch between actual priority (dataset) and predicted priority (model). You can download the results.\n\n**What you learn:** What High Priority barangays need most and suggested actions. Use these as a planning guide.')
     st.markdown("### Policy Recommendations & Gap Analysis")
     basis = st.radio("High Priority barangays are taken from:", ["Actual priority (dataset)", "Predicted priority (model)"],
                      horizontal=True, key="policy_basis")
@@ -1487,6 +1497,7 @@ with tabs[9]:
 
 # ---------------------------- Data & preparation ----------------------------
 with tabs[10]:
+    st.info('**How to use:** Scroll through the tables, open the rubric section, or download the cleaned data.\n\n**What you learn:** How the dataset was cleaned and checked before it was used.')
     st.markdown("### Data Preparation Log")
     log_df = pd.DataFrame(log, columns=["Step", "Rows affected"])
     log_df["Rows affected"] = log_df["Rows affected"].astype(str)
