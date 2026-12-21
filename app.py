@@ -683,6 +683,47 @@ def clean_axes(ax):
     ax.spines["right"].set_visible(False)
 
 
+# plain-language meaning of table columns
+COLUMN_HELP = {
+    "Municipality": "Town or city", "City": "Town or city", "Barangay": "Barangay name",
+    "Barangays": "Number of barangays", "Total barangays": "Number of barangays",
+    "Households": "Number of households", "Population": "Number of residents",
+    "High Priority": "Number of barangays needing immediate help", "Medium Priority": "Number needing improvement",
+    "Low Priority": "Number with adequate services", "% High Priority": "Share of barangays that are High Priority",
+    "Priority": "Priority level", "Actual Priority": "Priority level in the dataset",
+    "Predicted Priority (cross-validated)": "Priority level guessed by the model",
+    "Indicator": "What is being measured", "Value": "The barangay's figure",
+    "Need level": "High, Medium or Low need", "Level": "High, Medium or Low need",
+    "All-barangay average": "Average of all barangays", "Rank (1 = worst)": "Position; 1 has the greatest need",
+    "Current situation": "Present figures", "Suggested action": "Recommended response",
+    "Suggested Response": "Recommended response", "High needs": "Number of High needs",
+    "High Needs": "List of High needs", "Primary Gap": "Most pressing need", "Primary_Gap": "Most pressing need",
+    "Model": "Computer method used to predict priority", "Train Accuracy": "Share correct on data it learned from",
+    "Test Accuracy": "Share correct on new data", "Precision": "How often its predicted levels are right",
+    "Recall": "How many of each actual level it finds", "F1": "Balance of precision and recall",
+    "CV Accuracy (all)": "Average accuracy over 5 rounds of testing", "CV F1 (all)": "Balance score over 5 rounds",
+    "Accuracy": "Share of correct predictions", "Correct predictions": "Number guessed correctly",
+    "High found": "Actual High barangays correctly found", "Medium found": "Actual Medium barangays correctly found",
+    "Low found": "Actual Low barangays correctly found",
+    "Roads": "Number of roads", "Road name": "Name of the road", "Road level": "Road need level",
+    "Total km": "Road length in kilometres", "Good": "Km in good condition", "Fair": "Km in fair condition",
+    "Poor": "Km in poor condition", "Bad": "Km in bad condition", "Concrete": "Km of concrete road",
+    "Gravel": "Km of gravel road", "Earth": "Km of earth road", "Paved": "Km paved", "Unpaved": "Km unpaved",
+    "Disaster": "Main disaster listed", "Disaster name": "Main disaster listed",
+    "Risk level": "Disaster risk level", "Hazard Level": "Disaster risk level",
+    "Step": "Data cleaning action", "Rows affected": "Number of records changed or checked",
+    "Check": "Data quality issue", "Count": "Number of cases", "Details": "Records concerned",
+}
+
+
+def explained_table(data, **kwargs):
+    st.dataframe(data, **kwargs)
+    frame = getattr(data, "data", data)
+    notes = [f"**{c}**: {COLUMN_HELP[c]}" for c in [frame.index.name, *frame.columns] if c in COLUMN_HELP]
+    if notes:
+        st.caption("Columns: " + " · ".join(notes))
+
+
 # ============================================================================
 # Tabs
 # ============================================================================
@@ -737,6 +778,7 @@ with tabs[0]:
             plt.xticks(rotation=60, ha="right", fontsize=8)
             clean_axes(ax)
             plt.tight_layout()
+            st.caption('Each bar is a group; its colors show how many barangays are High (red), Medium (amber) or Low (green) priority.')
             show(fig)
 
         with colB:
@@ -752,6 +794,7 @@ with tabs[0]:
             ax2.legend(title="Priority", frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
             clean_axes(ax2)
             plt.tight_layout()
+            st.caption('Each line is a priority level; each point is the average value in one municipality.')
             show(fig2)
             st.caption("Gaps in a line mean that municipality has no barangay at that priority level.")
     else:
@@ -773,6 +816,7 @@ with tabs[0]:
         ax.margins(x=0.1)
         clean_axes(ax)
         plt.tight_layout()
+        st.caption('Each bar is a barangay. Longer bars mean a higher value; the color shows its priority level.')
         show(fig)
         st.caption("Red = High, amber = Medium, green = Low priority.")
 
@@ -796,7 +840,7 @@ with tabs[0]:
         "Water": "Avg water access (%)", "Internet": "Avg internet access (%)",
         "Health_km": "Avg km to health facility", "School_km": "Avg km to high school",
         "% High": "% High Priority"})
-    st.dataframe(ms.sort_values("% High Priority", ascending=False), width="stretch", hide_index=True)
+    explained_table(ms.sort_values("% High Priority", ascending=False), width="stretch", hide_index=True)
 
     st.markdown("### Indicator Averages by Priority Level")
     avg_cols = ["Population", "Households", "Poverty_Count", "Unemployment_Count", "Poverty_Pct",
@@ -805,7 +849,7 @@ with tabs[0]:
     summary = df.groupby("Priority_Level")[avg_cols].mean().round(2)
     summary = summary.reindex([c for c in PRIORITY_ORDER if c in summary.index])
     summary.columns = [NUM_LABELS.get(c, c) for c in summary.columns]
-    st.dataframe(summary, width="stretch")
+    explained_table(summary, width="stretch")
 
 # ---------------------------- Barangay profile -------------------------------
 with tabs[1]:
@@ -853,7 +897,7 @@ with tabs[1]:
         "Indicator": f"Disaster: {row['Hazard']}", "Value": row["Hazard"], "Need level": row["Hazard_Level"],
         f"{p_city} average": "", "All-barangay average": "", "Rank (1 = worst)": "",
     })
-    st.dataframe(pd.DataFrame(prof_rows), width="stretch", hide_index=True)
+    explained_table(pd.DataFrame(prof_rows), width="stretch", hide_index=True)
     st.write(f"High-need dimensions: **{row['High_Needs'] or 'none'}** ({int(row['High_Need_Count'])} of 7).")
 
     st.markdown("---")
@@ -882,7 +926,7 @@ with tabs[1]:
         settings = {c: st.column_config.NumberColumn(format=fmt) for c in (value_label, "All-barangay average")}
     result["Rank (1 = worst)"] = rank.astype(int)
     result = result.sort_values(["Rank (1 = worst)", "Municipality", "Barangay"])
-    st.dataframe(result, width="stretch", hide_index=True, height=600, column_config=settings)
+    explained_table(result, width="stretch", hide_index=True, height=600, column_config=settings)
     st.caption("Barangays with the same value share the same rank. Disaster risk is ranked by its level only.")
     st.download_button("Download this table as CSV", data=result.to_csv(index=False).encode("utf-8"),
                        file_name="barangay_classification.csv", mime="text/csv", key="dl_class")
@@ -932,13 +976,14 @@ with tabs[2]:
         ax.set_xlabel("Share of all barangays with High need (%)")
         clean_axes(ax)
         plt.tight_layout()
+        st.caption('Longer bars mean more barangays have High need for that item.')
         show(fig)
 
         st.markdown("#### 2. Where are the needs concentrated?")
         by_city = high.groupby(df["City"]).mean() * 100
         by_city = by_city.loc[by_city.mean(axis=1).sort_values(ascending=False).index, totals.index]
         by_city.index.name = "Municipality"
-        st.dataframe(
+        explained_table(
             by_city.round(0).reset_index(), width="stretch", hide_index=True,
             column_config={c: st.column_config.ProgressColumn(c, format="%.0f%%", min_value=0, max_value=100)
                            for c in by_city.columns})
@@ -955,6 +1000,7 @@ with tabs[2]:
         ax.margins(y=0.15)
         clean_axes(ax)
         plt.tight_layout()
+        st.caption('Each bar shows the middle (median) value for barangays at that priority level.')
         show(fig)
         st.caption("The median is the middle barangay in each group, so a few extreme values do not distort it.")
 
@@ -975,6 +1021,7 @@ with tabs[2]:
         ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
         clean_axes(ax)
         plt.tight_layout()
+        st.caption('Each row is a need level. Colors show the share of High, Medium and Low priority barangays in it.')
         show(fig)
 
         st.markdown("#### 5. Disaster risk by type")
@@ -982,7 +1029,7 @@ with tabs[2]:
             columns=PRIORITY_ORDER, fill_value=0)
         haz["Total barangays"] = haz.sum(axis=1)
         haz = haz.reset_index().rename(columns={"Hazard": "Disaster", "Hazard_Level": "Risk level"})
-        st.dataframe(haz.sort_values("Total barangays", ascending=False), width="stretch", hide_index=True)
+        explained_table(haz.sort_values("Total barangays", ascending=False), width="stretch", hide_index=True)
         if "Hazard" in legend:
             with st.expander("Disaster risk legend from the dataset"):
                 st.text(legend["Hazard"])
@@ -1008,6 +1055,7 @@ with tabs[2]:
         ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
         clean_axes(ax)
         plt.tight_layout()
+        st.caption('Dark blue is this municipality; gray is all barangays. A longer blue bar means the need is more common here.')
         show(fig)
 
         st.markdown("#### Need level of each barangay")
@@ -1015,7 +1063,7 @@ with tabs[2]:
         table = table[["Barangay", "Priority_Level", "High_Need_Count"] + [NEED_COLS[k] for k in dims]]
         table = table.rename(columns={"Priority_Level": "Priority", "High_Need_Count": "High needs",
                                       **{NEED_COLS[k]: v for k, v in dims.items()}})
-        st.dataframe(table.style.map(color_level, subset=list(dims.values())), width="stretch", hide_index=True)
+        explained_table(table.style.map(color_level, subset=list(dims.values())), width="stretch", hide_index=True)
 
     else:
         s1, s2 = st.columns(2)
@@ -1044,7 +1092,7 @@ with tabs[2]:
             "Suggested action": GAP_ACTIONS[k] if rec[NEED_COLS[k]] == "High" else "",
         } for k, label in dims.items()])
         st.markdown(f"#### Need profile: {name}, {town}")
-        st.dataframe(profile.style.map(color_level, subset=["Need level"]), width="stretch", hide_index=True)
+        explained_table(profile.style.map(color_level, subset=["Need level"]), width="stretch", hide_index=True)
 
 # ---------------------------- Health & school access ------------------------
 with tabs[3]:
@@ -1072,6 +1120,7 @@ with tabs[3]:
             ax.legend(frameon=False, fontsize=8)
             clean_axes(ax)
             plt.tight_layout()
+            st.caption('Each dot is a barangay. Dots farther right are farther away; dots higher up take longer to travel.')
             show(fig)
 
     cC, cD = st.columns(2)
@@ -1086,6 +1135,7 @@ with tabs[3]:
             ax.set_ylabel("")
             clean_axes(ax)
             plt.tight_layout()
+            st.caption('Longer bars mean barangays in that municipality are farther away on average.')
             show(fig)
 
     st.markdown("#### Hardest-to-reach barangays")
@@ -1097,7 +1147,7 @@ with tabs[3]:
         ["City", "Barangay", km_col, min_col, need_col, "Priority_Level"]].rename(columns={
             "City": "Municipality", km_col: "Distance (km)", min_col: "Travel time (min)",
             need_col: "Need level", "Priority_Level": "Actual Priority"})
-    st.dataframe(far, width="stretch", hide_index=True)
+    explained_table(far, width="stretch", hide_index=True)
     st.caption("A distance of 0 km means the dataset records a facility at (or inside) the barangay.")
 
 # ---------------------------- Road network ----------------------------------
@@ -1130,6 +1180,7 @@ with tabs[4]:
             plt.xticks(rotation=60, ha="right", fontsize=8)
             clean_axes(ax)
             plt.tight_layout()
+            st.caption("Each bar shows a municipality's road length, divided by condition from Good to Bad.")
             show(fig)
         with colB:
             surf = rm.set_index("Municipality")[["Concrete", "Gravel", "Earth"]]
@@ -1143,6 +1194,7 @@ with tabs[4]:
             plt.xticks(rotation=60, ha="right", fontsize=8)
             clean_axes(ax)
             plt.tight_layout()
+            st.caption("Each bar shows a municipality's road length, divided into concrete, gravel and earth.")
             show(fig)
 
         st.markdown("#### By municipality")
@@ -1150,7 +1202,7 @@ with tabs[4]:
         table.columns = ["Municipality", "Roads", "Total km", "Poor/Bad (% of rated km)",
                          "Unpaved (% of surfaced km)", "Road level"]
         table = table.sort_values("Poor/Bad (% of rated km)", ascending=False, na_position="last")
-        st.dataframe(table, width="stretch", hide_index=True)
+        explained_table(table, width="stretch", hide_index=True)
 
         st.markdown("#### By road name")
         r1, r2, r3, r4 = st.columns(4)
@@ -1179,7 +1231,7 @@ with tabs[4]:
                  "Concrete", "Gravel", "Earth", "Paved", "Unpaved", "Poor/Bad (%)", "Road_Level"]].rename(columns={
             "Road_Name": "Road name", "Linked_Barangays": "Barangay in road name", "Total_km": "Total km",
             "Road_Level": "Road level"})
-        st.dataframe(rv.sort_values(["Municipality", "Road name"]), width="stretch", hide_index=True)
+        explained_table(rv.sort_values(["Municipality", "Road name"]), width="stretch", hide_index=True)
         st.download_button("Download road table as CSV", data=rv.to_csv(index=False).encode("utf-8"),
                            file_name="road_table.csv", mime="text/csv")
 
@@ -1202,15 +1254,16 @@ with tabs[5]:
                f"{len(df)} barangays, which is steadier than a single {out['n_test']}-barangay test split.")
     disp = results_df.copy().round(3)
     try:
-        st.dataframe(disp.style.highlight_max(axis=0, color="#dbeafe"), width="stretch")
+        explained_table(disp.style.highlight_max(axis=0, color="#dbeafe"), width="stretch")
     except Exception:
-        st.dataframe(disp, width="stretch")
+        explained_table(disp, width="stretch")
 
     fig, ax = plt.subplots(figsize=(10, 3.5))
     results_df["CV F1 (all)"].sort_values().plot(kind="barh", ax=ax, color="#1e40af")
     ax.set_xlabel("Macro F1 Score (5-fold cross-validation, all barangays)")
     clean_axes(ax)
     plt.tight_layout()
+    st.caption('A longer bar means the model balances all three priority levels better (1.0 is perfect).')
     show(fig)
 
     best_model = results_df["CV F1 (all)"].idxmax()
@@ -1245,6 +1298,7 @@ with tabs[6]:
         ax.set_title("Top features by mutual information", fontsize=10)
         clean_axes(ax)
         plt.tight_layout()
+        st.caption('A longer bar means the information tells us more about priority level.')
         show(fig)
     with c2:
         rf_plot = rf_importance.sort_values()
@@ -1255,6 +1309,7 @@ with tabs[6]:
         ax.set_title("Random Forest on the retained features", fontsize=10)
         clean_axes(ax)
         plt.tight_layout()
+        st.caption('A longer bar means the Random Forest model relied on that information more.')
         show(fig)
 
     top3 = [FRIENDLY[i] for i in mi_sorted.head(3).index]
@@ -1303,7 +1358,7 @@ with tabs[7]:
             show(fig)
 
     st.markdown("#### Summary by priority level")
-    st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+    explained_table(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
     st.write("Percentages in each matrix are shares of the actual level in that row. Check **Low found** as well "
              "as accuracy: a model can score well overall while missing most Low Priority barangays.")
 
@@ -1345,7 +1400,7 @@ with tabs[8]:
     view = (view.assign(_r=view["Actual Priority"].map(rank))
                 .sort_values(["_r", "Municipality", "Barangay"], ascending=[False, True, True])
                 .drop(columns="_r"))
-    st.dataframe(view, width="stretch", hide_index=True)
+    explained_table(view, width="stretch", hide_index=True)
     st.download_button("Download registry as CSV", data=view.to_csv(index=False).encode("utf-8"),
                        file_name="barangay_priority_registry.csv", mime="text/csv")
     st.write(f"Showing {len(view)} barangays, of which {int((view['Actual Priority'] == 'High Priority').sum())} "
@@ -1416,6 +1471,7 @@ with tabs[8]:
             plt.xticks(rotation=60, ha="right", fontsize=8)
             clean_axes(ax)
             plt.tight_layout()
+            st.caption('Bars show road length in kilometres by condition: Good, Fair, Poor and Bad.')
             show(fig)
 
             rd["Rated_km"] = rd[["Good", "Fair", "Poor", "Bad"]].sum(axis=1)
@@ -1428,7 +1484,7 @@ with tabs[8]:
                             "Bad", "Concrete", "Gravel", "Earth", "Poor/Bad (%)", "Unpaved (%)", "Road_Level"]].rename(
                 columns={"Road_Name": "Road name", "Total_km": "Total km", "Road_Level": "Road level"})
             road_view[["Poor/Bad (%)", "Unpaved (%)"]] = road_view[["Poor/Bad (%)", "Unpaved (%)"]].round(1)
-            st.dataframe(road_view.sort_values(["Municipality", "Road name"]), width="stretch", hide_index=True)
+            explained_table(road_view.sort_values(["Municipality", "Road name"]), width="stretch", hide_index=True)
             st.download_button("Download road data as CSV", data=road_view.to_csv(index=False).encode("utf-8"),
                                file_name="registry_road_data.csv", mime="text/csv")
 
@@ -1448,7 +1504,7 @@ with tabs[9]:
             gap_city = hp.groupby(["City", "Primary_Gap"]).size().reset_index(name="Barangays")
             gap_city = gap_city.sort_values(["Barangays", "City"], ascending=[False, True])
             gap_city = gap_city.rename(columns={"City": "Municipality", "Primary_Gap": "Primary Gap"})
-            st.dataframe(gap_city, width="stretch", hide_index=True)
+            explained_table(gap_city, width="stretch", hide_index=True)
         with c2:
             top_gaps = hp["Primary_Gap"].value_counts()
             fig, ax = plt.subplots(figsize=(6, 3.4))
@@ -1456,6 +1512,7 @@ with tabs[9]:
             ax.set_xlabel("Number of barangays")
             clean_axes(ax)
             plt.tight_layout()
+            st.caption('Longer bars mean more High Priority barangays have that as their main need.')
             show(fig)
 
         top_gap, top_n = top_gaps.index[0], int(top_gaps.iloc[0])
@@ -1491,7 +1548,7 @@ with tabs[9]:
             "Water_Access": "Water Access (%)", "Internet_Access": "Internet Access (%)",
             "Health_Km": "Health km", "School_Km": "School km", "Hazard": "Disaster"})
         detail["Suggested Response"] = detail["Primary Gap"].map(GAP_ACTIONS)
-        st.dataframe(detail, width="stretch", hide_index=True)
+        explained_table(detail, width="stretch", hide_index=True)
         st.download_button("Download recommendations as CSV", data=detail.to_csv(index=False).encode("utf-8"),
                            file_name="barangay_policy_recommendations.csv", mime="text/csv")
 
@@ -1501,11 +1558,11 @@ with tabs[10]:
     st.markdown("### Data Preparation Log")
     log_df = pd.DataFrame(log, columns=["Step", "Rows affected"])
     log_df["Rows affected"] = log_df["Rows affected"].astype(str)
-    st.dataframe(log_df, width="stretch", hide_index=True)
+    explained_table(log_df, width="stretch", hide_index=True)
 
     st.markdown("### Data Quality Flags")
     if flags:
-        st.dataframe(pd.DataFrame(flags, columns=["Check", "Count", "Details"]).astype({"Count": str}),
+        explained_table(pd.DataFrame(flags, columns=["Check", "Count", "Details"]).astype({"Count": str}),
                      width="stretch", hide_index=True)
     else:
         st.write("No issues flagged.")
@@ -1519,12 +1576,12 @@ with tabs[10]:
                 st.text(txt)
 
     st.markdown("### Complete Cleaned Barangay Table")
-    st.dataframe(df, width="stretch", hide_index=True)
+    explained_table(df, width="stretch", hide_index=True)
     st.download_button("Download cleaned barangay table as CSV", data=df.to_csv(index=False).encode("utf-8"),
                        file_name="barangays_cleaned.csv", mime="text/csv")
     if has_roads:
         st.markdown("### Complete Road Table")
-        st.dataframe(road_detail, width="stretch", hide_index=True)
+        explained_table(road_detail, width="stretch", hide_index=True)
         st.download_button("Download road table as CSV", data=road_detail.to_csv(index=False).encode("utf-8"),
                            file_name="roads_cleaned.csv", mime="text/csv", key="dl_roads_full")
 
