@@ -818,7 +818,11 @@ with tabs[1]:
             "School_Km": "High school (km)", "School_Min": "School travel (min)",
             "Hazard": "Disaster", "Hazard_Level": "Hazard level",
             "High_Need_Count": "High needs (of 7)", "Primary_Gap": "Primary gap"}
-    profiles = df.sort_values(["City", "Barangay"])[list(cols)].rename(columns=cols)
+    # Rank 1 = most urgent: priority level, then number of High needs, then population
+    ranked = df.assign(_p=df["Priority_Level"].map(PRIORITY_CODE)).sort_values(
+        ["_p", "High_Need_Count", "Population", "City", "Barangay"], ascending=[False, False, False, True, True])
+    profiles = ranked[list(cols)].rename(columns=cols)
+    profiles.insert(0, "Rank", range(1, len(profiles) + 1))
     whole = ["Population", "Households", "Poor residents", "Unemployed residents",
              "Health travel (min)", "School travel (min)"]
     one_dec = ["Water access (%)", "Internet access (%)", "Health facility (km)", "High school (km)"]
@@ -826,6 +830,8 @@ with tabs[1]:
         profiles, width="stretch", hide_index=True, height=600,
         column_config={**{c: st.column_config.NumberColumn(format="%d") for c in whole},
                        **{c: st.column_config.NumberColumn(format="%.1f") for c in one_dec}})
+    st.caption("Rank 1 is the most urgent. Barangays are ranked by actual priority level, then by number of "
+               "High needs, then by population (larger first).")
     st.caption("Click a column name to sort, or use the search icon at the top of the table to find a barangay.")
     st.download_button("Download barangay profiles as CSV", data=profiles.to_csv(index=False).encode("utf-8"),
                        file_name="barangay_profiles.csv", mime="text/csv", key="dl_profiles")
