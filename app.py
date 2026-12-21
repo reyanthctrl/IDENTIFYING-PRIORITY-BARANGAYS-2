@@ -855,96 +855,160 @@ with tabs[1]:
 # ---------------------------- Need indicators -------------------------------
 with tabs[2]:
     st.markdown("### Community Need Indicators")
-    st.write("This page shows **which needs are most common**, **where they are concentrated**, and "
-             "**how they relate to priority level**. *High need* means a barangay is among those that "
-             "require the most support on that indicator.")
-
+    need_view = st.radio("View by", ["All barangays", "Municipality", "Barangay"], horizontal=True, key="need_view")
     dims = {"Poverty": "Poverty", "Unemployment": "Unemployment", "Water": "Water supply",
             "Internet": "Internet access", "Health": "Health facility access",
             "School": "High school access", "Hazard": "Disaster risk"}
-    high = pd.DataFrame({label: df[NEED_COLS[k]] == "High" for k, label in dims.items()})
-    totals = high.sum().sort_values(ascending=False)
 
-    n1, n2, n3 = st.columns(3)
-    n1.metric("Most widespread need", totals.index[0])
-    n2.metric("Barangays with that high need", f"{int(totals.iloc[0])} of {len(df)}")
-    n3.metric("Barangays with 4 or more high needs", int((df["High_Need_Count"] >= 4).sum()))
+    def color_level(v):
+        return {"High": "background-color: #fee2e2; color: #991b1b",
+                "Medium": "background-color: #fef3c7; color: #92400e",
+                "Low": "background-color: #dcfce7; color: #166534"}.get(v, "")
 
-    with st.expander("How is High need defined?"):
-        st.table(pd.DataFrame({
-            "Indicator": list(dims.values()),
-            "A barangay has High need when": [
-                "300 or more residents are poor", "100 or more residents are unemployed",
-                "Water access is below 73%", "Internet access is below 20%",
-                "The dataset rates health access as High need",
-                "The dataset rates school access as High need",
-                "Its listed disaster is rated High in the dataset legend"],
-        }))
+    if need_view == "All barangays":
+        st.write("Which needs are most common, where they are concentrated, and how they relate to priority level.")
+        high = pd.DataFrame({label: df[NEED_COLS[k]] == "High" for k, label in dims.items()})
+        totals = high.sum().sort_values(ascending=False)
 
-    st.markdown("#### 1. How common is each need?")
-    share = (totals / len(df) * 100).sort_values()
-    fig, ax = plt.subplots(figsize=(9, 3.6))
-    bars = ax.barh(share.index, share.values, color="#1e40af")
-    ax.bar_label(bars, labels=[f"{int(totals[i])} barangays ({share[i]:.0f}%)" for i in share.index],
-                 padding=4, fontsize=8)
-    ax.set_xlim(0, 125)
-    ax.set_xlabel("Share of all barangays with High need (%)")
-    clean_axes(ax)
-    plt.tight_layout()
-    show(fig)
+        n1, n2, n3 = st.columns(3)
+        n1.metric("Most widespread need", totals.index[0])
+        n2.metric("Barangays with that high need", f"{int(totals.iloc[0])} of {len(df)}")
+        n3.metric("Barangays with 4 or more high needs", int((df["High_Need_Count"] >= 4).sum()))
 
-    st.markdown("#### 2. Where are the needs concentrated?")
-    by_city = high.groupby(df["City"]).mean() * 100
-    by_city = by_city.loc[by_city.mean(axis=1).sort_values(ascending=False).index, totals.index]
-    by_city.index.name = "Municipality"
-    st.dataframe(
-        by_city.round(0).reset_index(), width="stretch", hide_index=True,
-        column_config={c: st.column_config.ProgressColumn(c, format="%.0f%%", min_value=0, max_value=100)
-                       for c in by_city.columns})
-    st.caption("Percentage of each municipality's barangays with High need. Municipalities with the highest "
-               "overall need are listed first. Click a column name to sort.")
+        with st.expander("How is High need defined?"):
+            st.table(pd.DataFrame({
+                "Indicator": list(dims.values()),
+                "A barangay has High need when": [
+                    "300 or more residents are poor", "100 or more residents are unemployed",
+                    "Water access is below 73%", "Internet access is below 20%",
+                    "The dataset rates health access as High need",
+                    "The dataset rates school access as High need",
+                    "Its listed disaster is rated High in the dataset legend"],
+            }))
 
-    st.markdown("#### 3. Typical values by priority level")
-    dist_var = st.selectbox("Choose an indicator", list(NUM_LABELS), format_func=NUM_LABELS.get, key="dist_var")
-    med = df.groupby("Priority_Level")[dist_var].median().reindex(PRIORITY_ORDER)
-    fig, ax = plt.subplots(figsize=(8, 3.4))
-    bars = ax.bar(PRIORITY_ORDER, med.values, color=[PALETTE[p] for p in PRIORITY_ORDER])
-    ax.bar_label(bars, fmt="%.1f", padding=3, fontsize=9)
-    ax.set_ylabel(f"Median {NUM_LABELS[dist_var].lower()}")
-    ax.margins(y=0.15)
-    clean_axes(ax)
-    plt.tight_layout()
-    show(fig)
-    st.caption("The median is the middle barangay in each group, so a few extreme values do not distort it.")
+        st.markdown("#### 1. How common is each need?")
+        share = (totals / len(df) * 100).sort_values()
+        fig, ax = plt.subplots(figsize=(9, 3.6))
+        bars = ax.barh(share.index, share.values, color="#1e40af")
+        ax.bar_label(bars, labels=[f"{int(totals[i])} barangays ({share[i]:.0f}%)" for i in share.index],
+                     padding=4, fontsize=8)
+        ax.set_xlim(0, 125)
+        ax.set_xlabel("Share of all barangays with High need (%)")
+        clean_axes(ax)
+        plt.tight_layout()
+        show(fig)
 
-    st.markdown("#### 4. How does need level relate to priority?")
-    cat = st.radio("Choose a need", list(dims), horizontal=True, format_func=dims.get, key="need_dim")
-    ct = pd.crosstab(df[NEED_COLS[cat]], df["Priority_Level"]).reindex(
-        index=["High", "Medium", "Low"], columns=PRIORITY_ORDER, fill_value=0).fillna(0).astype(int)
-    pct = (ct.div(ct.sum(axis=1).replace(0, np.nan), axis=0) * 100).fillna(0)
-    pct.index = [f"{lvl} need (n={int(ct.loc[lvl].sum())})" for lvl in ct.index]
-    fig, ax = plt.subplots(figsize=(9, 3))
-    pct.iloc[::-1].plot(kind="barh", stacked=True, ax=ax, color=[PALETTE[p] for p in PRIORITY_ORDER])
-    for container in ax.containers:
-        ax.bar_label(container, labels=[f"{v:.0f}%" if v >= 7 else "" for v in container.datavalues],
-                     label_type="center", color="white", fontsize=8)
-    ax.set_xlim(0, 100)
-    ax.set_xlabel("Share of barangays (%)")
-    ax.set_ylabel("")
-    ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
-    clean_axes(ax)
-    plt.tight_layout()
-    show(fig)
+        st.markdown("#### 2. Where are the needs concentrated?")
+        by_city = high.groupby(df["City"]).mean() * 100
+        by_city = by_city.loc[by_city.mean(axis=1).sort_values(ascending=False).index, totals.index]
+        by_city.index.name = "Municipality"
+        st.dataframe(
+            by_city.round(0).reset_index(), width="stretch", hide_index=True,
+            column_config={c: st.column_config.ProgressColumn(c, format="%.0f%%", min_value=0, max_value=100)
+                           for c in by_city.columns})
+        st.caption("Percentage of each municipality's barangays with High need. Municipalities with the highest "
+                   "overall need are listed first. Click a column name to sort.")
 
-    st.markdown("#### 5. Disaster risk by type")
-    haz = pd.crosstab([df["Hazard"], df["Hazard_Level"]], df["Priority_Level"]).reindex(
-        columns=PRIORITY_ORDER, fill_value=0)
-    haz["Total barangays"] = haz.sum(axis=1)
-    haz = haz.reset_index().rename(columns={"Hazard": "Disaster", "Hazard_Level": "Risk level"})
-    st.dataframe(haz.sort_values("Total barangays", ascending=False), width="stretch", hide_index=True)
-    if "Hazard" in legend:
-        with st.expander("Disaster risk legend from the dataset"):
-            st.text(legend["Hazard"])
+        st.markdown("#### 3. Typical values by priority level")
+        dist_var = st.selectbox("Choose an indicator", list(NUM_LABELS), format_func=NUM_LABELS.get, key="dist_var")
+        med = df.groupby("Priority_Level")[dist_var].median().reindex(PRIORITY_ORDER)
+        fig, ax = plt.subplots(figsize=(8, 3.4))
+        bars = ax.bar(PRIORITY_ORDER, med.values, color=[PALETTE[p] for p in PRIORITY_ORDER])
+        ax.bar_label(bars, fmt="%.1f", padding=3, fontsize=9)
+        ax.set_ylabel(f"Median {NUM_LABELS[dist_var].lower()}")
+        ax.margins(y=0.15)
+        clean_axes(ax)
+        plt.tight_layout()
+        show(fig)
+        st.caption("The median is the middle barangay in each group, so a few extreme values do not distort it.")
+
+        st.markdown("#### 4. How does need level relate to priority?")
+        cat = st.radio("Choose a need", list(dims), horizontal=True, format_func=dims.get, key="need_dim")
+        ct = pd.crosstab(df[NEED_COLS[cat]], df["Priority_Level"]).reindex(
+            index=["High", "Medium", "Low"], columns=PRIORITY_ORDER, fill_value=0).fillna(0).astype(int)
+        pct = (ct.div(ct.sum(axis=1).replace(0, np.nan), axis=0) * 100).fillna(0)
+        pct.index = [f"{lvl} need (n={int(ct.loc[lvl].sum())})" for lvl in ct.index]
+        fig, ax = plt.subplots(figsize=(9, 3))
+        pct.iloc[::-1].plot(kind="barh", stacked=True, ax=ax, color=[PALETTE[p] for p in PRIORITY_ORDER])
+        for container in ax.containers:
+            ax.bar_label(container, labels=[f"{v:.0f}%" if v >= 7 else "" for v in container.datavalues],
+                         label_type="center", color="white", fontsize=8)
+        ax.set_xlim(0, 100)
+        ax.set_xlabel("Share of barangays (%)")
+        ax.set_ylabel("")
+        ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+        clean_axes(ax)
+        plt.tight_layout()
+        show(fig)
+
+        st.markdown("#### 5. Disaster risk by type")
+        haz = pd.crosstab([df["Hazard"], df["Hazard_Level"]], df["Priority_Level"]).reindex(
+            columns=PRIORITY_ORDER, fill_value=0)
+        haz["Total barangays"] = haz.sum(axis=1)
+        haz = haz.reset_index().rename(columns={"Hazard": "Disaster", "Hazard_Level": "Risk level"})
+        st.dataframe(haz.sort_values("Total barangays", ascending=False), width="stretch", hide_index=True)
+        if "Hazard" in legend:
+            with st.expander("Disaster risk legend from the dataset"):
+                st.text(legend["Hazard"])
+
+    elif need_view == "Municipality":
+        town = st.selectbox("Municipality", sorted(df["City"].unique()), key="need_town")
+        sub = df[df["City"] == town]
+        share = pd.DataFrame({
+            "This municipality": [(sub[NEED_COLS[k]] == "High").mean() * 100 for k in dims],
+            "All barangays": [(df[NEED_COLS[k]] == "High").mean() * 100 for k in dims],
+        }, index=list(dims.values())).sort_values("This municipality")
+
+        t1, t2, t3 = st.columns(3)
+        t1.metric("Barangays", len(sub))
+        t2.metric("High Priority barangays", int((sub["Priority_Level"] == "High Priority").sum()))
+        t3.metric("Most widespread need", share.index[-1])
+
+        st.markdown(f"#### Share of barangays with High need: {town}")
+        fig, ax = plt.subplots(figsize=(9, 4.2))
+        share.plot(kind="barh", ax=ax, color=["#1e40af", "#cbd5e1"], width=0.75)
+        ax.set_xlabel("Barangays with High need (%)")
+        ax.set_xlim(0, 100)
+        ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+        clean_axes(ax)
+        plt.tight_layout()
+        show(fig)
+
+        st.markdown("#### Need level of each barangay")
+        table = sub.sort_values(["High_Need_Count", "Barangay"], ascending=[False, True])
+        table = table[["Barangay", "Priority_Level", "High_Need_Count"] + [NEED_COLS[k] for k in dims]]
+        table = table.rename(columns={"Priority_Level": "Priority", "High_Need_Count": "High needs",
+                                      **{NEED_COLS[k]: v for k, v in dims.items()}})
+        st.dataframe(table.style.map(color_level, subset=list(dims.values())), width="stretch", hide_index=True)
+
+    else:
+        s1, s2 = st.columns(2)
+        with s1:
+            town = st.selectbox("Municipality", sorted(df["City"].unique()), key="need_brgy_town")
+        with s2:
+            name = st.selectbox("Barangay", sorted(df.loc[df["City"] == town, "Barangay"]), key="need_brgy")
+        rec = df[(df["City"] == town) & (df["Barangay"] == name)].iloc[0]
+
+        b1, b2, b3 = st.columns(3)
+        b1.metric("Priority level", rec["Priority_Level"])
+        b2.metric("High needs", f"{int(rec['High_Need_Count'])} of {len(dims)}")
+        b3.metric("Primary gap", dims[rec["Primary_Gap"]])
+
+        current = {
+            "Poverty": f"{rec['Poverty_Count']:.0f} poor residents",
+            "Unemployment": f"{rec['Unemployment_Count']:.0f} unemployed residents",
+            "Water": f"{rec['Water_Access']:.1f}% with access",
+            "Internet": f"{rec['Internet_Access']:.1f}% with access",
+            "Health": f"{rec['Health_Km']:.1f} km, {rec['Health_Min']:.0f} min",
+            "School": f"{rec['School_Km']:.1f} km, {rec['School_Min']:.0f} min",
+            "Hazard": str(rec["Hazard"]),
+        }
+        profile = pd.DataFrame([{
+            "Indicator": label, "Current situation": current[k], "Need level": rec[NEED_COLS[k]],
+            "Suggested action": GAP_ACTIONS[k] if rec[NEED_COLS[k]] == "High" else "",
+        } for k, label in dims.items()])
+        st.markdown(f"#### Need profile: {name}, {town}")
+        st.dataframe(profile.style.map(color_level, subset=["Need level"]), width="stretch", hide_index=True)
 
 # ---------------------------- Health & school access ------------------------
 with tabs[3]:
