@@ -1650,27 +1650,6 @@ with tabs[8]:
             about('Each bar counts the High Priority barangays that have a particular problem as their most serious one.', 'You will learn which problem is most often the main concern. The longest bar points to the support that may reach the most barangays.')
             show(fig)
 
-        top_gap, top_n = top_gaps.index[0], int(top_gaps.iloc[0])
-        st.markdown("#### Automated Recommendations")
-        st.write(f"Across the {len(hp)} High Priority barangays, **{top_gap.lower()}** is the most frequent "
-                 f"primary gap, affecting {top_n} barangays. Suggested response: {GAP_ACTIONS[top_gap]}")
-        worst = gap_city.iloc[0]
-        st.write(f"**{worst['Municipality']}** has the largest cluster of High Priority barangays sharing one gap "
-                 f"({worst['Barangays']} barangays, **{worst['Primary Gap'].lower()}**).")
-
-        by_city = hp.groupby("City").size().sort_values(ascending=False)
-        st.write("High Priority barangays per municipality: " + ", ".join(f"{c} ({n})" for c, n in by_city.items()) + ".")
-
-        multi = hp[hp["High_Need_Count"] >= 4].sort_values("High_Need_Count", ascending=False)
-        if not multi.empty:
-            st.write("High Priority barangays with four or more High-need dimensions: "
-                     + ", ".join(f"{r.Barangay} ({r.City}, {int(r.High_Need_Count)})" for r in multi.itertuples()) + ".")
-
-        bad_roads = hp[(hp["Road_Source"] == "Barangay roads (by road name)") & (hp["Road_Poor_Bad_Pct"] >= 50)]
-        if not bad_roads.empty:
-            st.write("High Priority barangays whose own roads are mostly poor or bad (road repair is also advised): "
-                     + ", ".join(f"{r.Barangay} ({r.City}, {r.Road_Poor_Bad_Pct:.0f}%)" for r in bad_roads.itertuples()) + ".")
-
         with st.expander("What each gap means and the suggested response"):
             about('This table explains each type of gap and the response suggested for it.', 'You will learn what action is proposed for each problem. These are planning guides that local officials should still validate.')
             st.table(pd.DataFrame({"Gap": list(GAP_ACTIONS), "Suggested response": list(GAP_ACTIONS.values())}))
