@@ -611,14 +611,15 @@ def get_models():
 
 def class_scores(model, X):
     """One score per class, needed for ROC curves (SVM has no probabilities by default)."""
-    return model.predict_proba(X) if hasattr(model, "predict_proba") else model.decision_function(X)
+    s = model.predict_proba(X) if hasattr(model, "predict_proba") else model.decision_function(X)
+    return np.column_stack([-s, s]) if s.ndim == 1 else s
 
 
 def macro_roc(y_true, scores):
-    """Average of the three one-vs-rest ROC curves (Low, Medium, High)."""
+    """Average of the one-vs-rest ROC curves of all classes."""
     grid = np.linspace(0, 1, 201)
     tprs, aucs = [], []
-    for c in range(3):
+    for c in range(scores.shape[1]):
         fpr, tpr, _ = roc_curve((y_true == c).astype(int), scores[:, c])
         aucs.append(auc(fpr, tpr))
         tprs.append(np.interp(grid, fpr, tpr))
@@ -628,7 +629,7 @@ def macro_roc(y_true, scores):
 
 
 @st.cache_data(show_spinner="Training classifiers...")
-def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v3"):
+def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v4"):
     X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 
@@ -644,6 +645,8 @@ def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v3"
         method = "predict_proba" if hasattr(est, "predict_proba") else "decision_function"
         cv_score = cross_val_predict(make_pipeline(get_models()[name], k), X, y, cv=cv, method=method)
         rocs[name] = macro_roc(y_te, class_scores(pipe, X_te))
+        if cv_score.ndim == 1:
+            cv_score = np.column_stack([-cv_score, cv_score])
         rocs_cv[name] = macro_roc(y, cv_score)
         rows.append({
             "Model": name,
@@ -657,8 +660,8 @@ def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v3"
             "CV Precision": precision_score(y, cv_pred, average="macro", zero_division=0),
             "CV Recall": recall_score(y, cv_pred, average="macro", zero_division=0),
         })
-        cms[name] = confusion_matrix(y_te, te_pred, labels=[0, 1, 2])
-        cms_cv[name] = confusion_matrix(y, cv_pred, labels=[0, 1, 2])
+        cms[name] = confusion_matrix(y_te, te_pred, labels=np.unique(y))
+        cms_cv[name] = confusion_matrix(y, cv_pred, labels=np.unique(y))
 
     rf_pipe = fitted["Random Forest"]
     mask = rf_pipe.named_steps["select"].get_support()
@@ -1317,17 +1320,25 @@ with tabs[5]:
           'Switch between **Test split** (unseen barangays) and **Cross-validation** (every barangay). '
           'Everything on this tab follows the switch.')
     st.markdown("### Model Evaluation")
+    target = st.radio("Predict:", ["High vs Not High Priority", "Three levels (Low, Medium, High)"],
+                      horizontal=True, key="eval_target")
+    two = target.startswith("High")
+    labels = ["Not High", "High"] if two else ["Low", "Medium", "High"]
+    ev = run_models(X, (y == PRIORITY_CODE["High Priority"]).astype(int), k_features) if two else out
+    ev_results = ev["results"]
+    if two:
+        st.caption("Low and Medium are combined as Not High. The other tabs still use all three levels.")
     basis_eval = st.radio("Based on:", ["Test split", "Cross-validation (all barangays)"],
                           horizontal=True, key="eval_basis")
     is_test = basis_eval == "Test split"
-    matrices = out["cms"] if is_test else out["cms_cv"]
-    curves = out["rocs"] if is_test else out["rocs_cv"]
-    st.caption(f"{out['n_train']} barangays for training, {out['n_test']} held out for testing. "
-               "Precision, recall, F1 and AUC are macro averages, so Low, Medium and High count equally.")
+    matrices = ev["cms"] if is_test else ev["cms_cv"]
+    curves = ev["rocs"] if is_test else ev["rocs_cv"]
+    st.caption(f"{ev['n_train']} barangays for training, {ev['n_test']} held out for testing. "
+               "Precision, recall, F1 and AUC are macro averages, so every class counts equally.")
 
     cols = (["Test Accuracy", "Precision", "Recall", "F1"] if is_test
             else ["CV Accuracy (all)", "CV Precision", "CV Recall", "CV F1 (all)"])
-    scores = results_df[cols].copy()
+    scores = ev_results[cols].copy()
     scores.columns = ["Accuracy", "Precision", "Recall", "F1-Score"]
 
     # ---- best score per metric
@@ -1344,13 +1355,13 @@ with tabs[5]:
     st.markdown("#### Detailed Algorithm Comparison")
     table = scores.copy()
     table["ROC-AUC"] = [curves[m][2] for m in table.index]
-    table["Train Accuracy"] = results_df["Train Accuracy"]
+    table["Train Accuracy"] = ev_results["Train Accuracy"]
     show_table(table.style.format("{:.4f}").highlight_max(axis=0, props="background-color: #dbeafe; color: #0f172a;"),
                width="stretch")
 
-    st.info(f"Reference point: always predicting the most common priority level would be right "
-            f"{out['baseline']:.1%} of the time. Models close to that are learning little.")
-    gap = results_df["Train Accuracy"] - results_df["Test Accuracy"]
+    st.info(f"Reference point: always predicting the most common class would be right "
+            f"{ev['baseline']:.1%} of the time. Models close to that are learning little.")
+    gap = ev_results["Train Accuracy"] - ev_results["Test Accuracy"]
     overfit = gap[gap > 0.15]
     if not overfit.empty:
         st.caption("Large train-vs-test gap (possible overfitting): " + ", ".join(overfit.index))
@@ -1370,13 +1381,12 @@ with tabs[5]:
         clean_axes(ax)
         plt.tight_layout()
         show(fig, "**ROC curves.** A curve closer to the top left corner is better. Each line averages "
-                  "the Low, Medium and High curves.")
+                  "the curves of all classes.")
 
     # ---- confusion matrices
     st.markdown("#### Confusion Matrices")
     st.caption("Rows are actual levels, columns are predicted levels. The diagonal boxes are correct. "
                "Darker means a larger share of that row.")
-    labels = ["Low", "Medium", "High"]
     summary_rows = []
     grid = st.columns(2) + st.columns(2)
     for holder, (name, cm) in zip(grid, matrices.items()):
@@ -1387,13 +1397,13 @@ with tabs[5]:
         with holder:
             fig, ax = plt.subplots(figsize=(5, 4))
             ax.imshow(pct, cmap="Blues", vmin=0, vmax=1)
-            ax.set_xticks(range(3), labels)
-            ax.set_yticks(range(3), labels)
+            ax.set_xticks(range(len(labels)), labels)
+            ax.set_yticks(range(len(labels)), labels)
             ax.set_xlabel("Predicted")
             ax.set_ylabel("Actual")
             ax.set_title(name, fontsize=12, fontweight="bold")
-            for i in range(3):
-                for j in range(3):
+            for i in range(len(labels)):
+                for j in range(len(labels)):
                     ax.text(j, i, f"{cm[i, j]}\n({pct[i, j]:.0%})", ha="center", va="center",
                             color="white" if pct[i, j] > 0.5 else "black")
             plt.tight_layout()
@@ -1407,7 +1417,7 @@ with tabs[5]:
         "**Decision Tree** gives rules that are easy to follow and explain. **Random Forest** combines many trees, "
         "which usually makes it more stable and shows which indicators matter. **Gaussian Naive Bayes** is a fast, "
         "simple probability baseline that can work on small datasets. **Support Vector Machine** can draw curved "
-        "boundaries between priority levels."
+        "boundaries between classes."
     )
 
 # ---------------------------- Feature importance ----------------------------
