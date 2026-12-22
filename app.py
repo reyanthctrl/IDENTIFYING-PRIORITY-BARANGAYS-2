@@ -20,6 +20,7 @@ from sklearn.model_selection import (
 )
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, f1_score, confusion_matrix,
+    roc_curve, auc,
 )
 
 # ============================================================================
@@ -39,6 +40,13 @@ st.markdown("""
 }
 .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] { display: none; }
 h1, h2, h3 { color: #1e3a8a; }
+.metric-card {
+    border: 1px solid #cbd5e1; border-top: 4px solid #1e40af; border-radius: 8px;
+    background: #ffffff; padding: 16px; text-align: center; margin-bottom: 8px;
+}
+.metric-card .label { color: #475569; font-weight: 600; }
+.metric-card .value { color: #1e40af; font-size: 2rem; font-weight: 700; }
+.metric-card .best { color: #475569; font-size: 0.9rem; }
 .dashboard-subtitle { font-size: 1.1rem; color: #475569; margin-bottom: 2rem; }
 </style>
 """, unsafe_allow_html=True)
@@ -601,12 +609,31 @@ def get_models():
     }
 
 
+def class_scores(model, X):
+    """One score per class, needed for ROC curves (SVM has no probabilities by default)."""
+    return model.predict_proba(X) if hasattr(model, "predict_proba") else model.decision_function(X)
+
+
+def macro_roc(y_true, scores):
+    """Average of the three one-vs-rest ROC curves (Low, Medium, High)."""
+    grid = np.linspace(0, 1, 201)
+    tprs, aucs = [], []
+    for c in range(3):
+        fpr, tpr, _ = roc_curve((y_true == c).astype(int), scores[:, c])
+        aucs.append(auc(fpr, tpr))
+        tprs.append(np.interp(grid, fpr, tpr))
+    mean_tpr = np.mean(tprs, axis=0)
+    mean_tpr[0] = 0.0
+    return np.r_[0.0, grid], np.r_[0.0, mean_tpr], float(np.mean(aucs))
+
+
 @st.cache_data(show_spinner="Training classifiers...")
-def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v2"):
+def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v3"):
     X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 
     rows, fitted, cms, cms_cv, cv_preds = [], {}, {}, {}, {}
+    rocs, rocs_cv = {}, {}
     for name, est in get_models().items():
         pipe = make_pipeline(est, k).fit(X_tr, y_tr)
         fitted[name] = pipe
@@ -614,6 +641,10 @@ def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v2"
         # out-of-sample prediction for every barangay (each one predicted by a model that never saw it)
         cv_pred = cross_val_predict(make_pipeline(get_models()[name], k), X, y, cv=cv)
         cv_preds[name] = cv_pred
+        method = "predict_proba" if hasattr(est, "predict_proba") else "decision_function"
+        cv_score = cross_val_predict(make_pipeline(get_models()[name], k), X, y, cv=cv, method=method)
+        rocs[name] = macro_roc(y_te, class_scores(pipe, X_te))
+        rocs_cv[name] = macro_roc(y, cv_score)
         rows.append({
             "Model": name,
             "Train Accuracy": accuracy_score(y_tr, tr_pred),
@@ -623,6 +654,8 @@ def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v2"
             "F1": f1_score(y_te, te_pred, average="macro", zero_division=0),
             "CV Accuracy (all)": accuracy_score(y, cv_pred),
             "CV F1 (all)": f1_score(y, cv_pred, average="macro", zero_division=0),
+            "CV Precision": precision_score(y, cv_pred, average="macro", zero_division=0),
+            "CV Recall": recall_score(y, cv_pred, average="macro", zero_division=0),
         })
         cms[name] = confusion_matrix(y_te, te_pred, labels=[0, 1, 2])
         cms_cv[name] = confusion_matrix(y, cv_pred, labels=[0, 1, 2])
@@ -633,7 +666,7 @@ def run_models(X: pd.DataFrame, y: np.ndarray, k: int, version: str = "tuned-v2"
     rf_imp = pd.Series(rf_pipe.named_steps["clf"].feature_importances_, index=selected)
     mi_all = pd.Series(mutual_info_classif(MinMaxScaler().fit_transform(X), y, random_state=42), index=X.columns)
     return {
-        "results": pd.DataFrame(rows).set_index("Model"), "cms": cms, "cms_cv": cms_cv,
+        "results": pd.DataFrame(rows).set_index("Model"), "cms": cms, "cms_cv": cms_cv, "rocs": rocs, "rocs_cv": rocs_cv,
         "selected": selected, "rf_imp": rf_imp, "cv_preds": cv_preds, "mi": mi_all,
         "n_train": len(y_tr), "n_test": len(y_te),
         "baseline": float(np.bincount(y).max() / len(y)),
@@ -710,6 +743,7 @@ COLUMN_HELP = [  # (words in the column name, meaning); first match wins
     ("test accuracy", "share correct on unseen test barangays"),
     ("cv accuracy", "share correct in 5-round cross-validation"),
     ("accuracy", "share of predictions that are correct"),
+    ("auc", "how well the model separates the levels (0.5 = guessing, 1 = perfect)"),
     ("precision", "of those predicted as a level, how many really are"),
     ("recall", "of those really in a level, how many were found"),
     ("f1", "balance of precision and recall (0 to 1, higher is better)"),
@@ -766,7 +800,7 @@ with st.expander("How to use this dashboard (read me first)", expanded=True):
 # ============================================================================
 tabs = st.tabs([
     "Overview", "Barangay Profile", "Need Indicators", "Health & School Access", "Road Network",
-    "Model Performance", "Feature Importance", "Confusion Matrix", "Priority Registry",
+    "Model Evaluation", "Feature Importance", "Priority Registry",
     "Policy Recommendations", "Data & Preparation",
 ])
 
@@ -1277,42 +1311,104 @@ with tabs[4]:
             + "Roads with level 'Not rated' have no condition or surface kilometres recorded."
         )
 
-# ---------------------------- Model performance -----------------------------
+# ---------------------------- Model evaluation ------------------------------
 with tabs[5]:
-    guide('How well each computer model predicts the priority level. Higher scores are better.',
-          'Change the model settings in the left sidebar; the scores update.')
-    st.markdown("### Algorithm Performance Metrics")
-    st.caption(f"{out['n_train']} barangays for training, {out['n_test']} held out for testing. Feature scaling and "
-               f"selection are fit on the training split only. 'CV' columns use 5-fold cross-validation over all "
-               f"{len(df)} barangays, which is steadier than a single {out['n_test']}-barangay test split.")
-    disp = results_df.copy().round(3)
-    try:
-        show_table(disp.style.highlight_max(axis=0, color="#dbeafe"), width="stretch")
-    except Exception:
-        show_table(disp, width="stretch")
+    guide('How well each computer model predicts the priority level, and where it makes mistakes.',
+          'Switch between **Test split** (unseen barangays) and **Cross-validation** (every barangay). '
+          'Everything on this tab follows the switch.')
+    st.markdown("### Model Evaluation")
+    basis_eval = st.radio("Based on:", ["Test split", "Cross-validation (all barangays)"],
+                          horizontal=True, key="eval_basis")
+    is_test = basis_eval == "Test split"
+    matrices = out["cms"] if is_test else out["cms_cv"]
+    curves = out["rocs"] if is_test else out["rocs_cv"]
+    st.caption(f"{out['n_train']} barangays for training, {out['n_test']} held out for testing. "
+               "Precision, recall, F1 and AUC are macro averages, so Low, Medium and High count equally.")
 
-    fig, ax = plt.subplots(figsize=(10, 3.5))
-    results_df["CV F1 (all)"].sort_values().plot(kind="barh", ax=ax, color="#1e40af")
-    ax.set_xlabel("Macro F1 Score (5-fold cross-validation, all barangays)")
-    clean_axes(ax)
-    plt.tight_layout()
-    show(fig, '**Model comparison.** Longer bar = better at identifying all three priority levels (macro F1, from 0 to 1).')
+    cols = (["Test Accuracy", "Precision", "Recall", "F1"] if is_test
+            else ["CV Accuracy (all)", "CV Precision", "CV Recall", "CV F1 (all)"])
+    scores = results_df[cols].copy()
+    scores.columns = ["Accuracy", "Precision", "Recall", "F1-Score"]
 
-    best_model = results_df["CV F1 (all)"].idxmax()
-    st.write(
-        f"With {k_features} retained features, **{best_model}** has the highest cross-validated macro F1 "
-        f"({results_df.loc[best_model, 'CV F1 (all)']:.3f}). Macro F1 weighs all three priority levels equally, which "
-        f"matters because Low Priority barangays are the smallest group."
-    )
-    st.info(
-        f"Reference point: always predicting the most common priority level would be right "
-        f"{out['baseline']:.1%} of the time. Compare the accuracy columns with that number before trusting a model; "
-        f"models close to it are learning little beyond the class sizes."
-    )
+    # ---- best score per metric
+    st.markdown("#### Performance Metrics")
+    for holder, metric in zip(st.columns(4), scores.columns):
+        best = scores[metric].max()
+        winners = ", ".join(scores.index[np.isclose(scores[metric], best)])
+        holder.markdown(
+            f'<div class="metric-card"><div class="label">{metric}</div>'
+            f'<div class="value">{best:.2%}</div><div class="best">Best: {winners}</div></div>',
+            unsafe_allow_html=True)
+
+    # ---- comparison table
+    st.markdown("#### Detailed Algorithm Comparison")
+    table = scores.copy()
+    table["ROC-AUC"] = [curves[m][2] for m in table.index]
+    table["Train Accuracy"] = results_df["Train Accuracy"]
+    show_table(table.style.format("{:.4f}").highlight_max(axis=0, props="background-color: #dbeafe; color: #0f172a;"),
+               width="stretch")
+
+    st.info(f"Reference point: always predicting the most common priority level would be right "
+            f"{out['baseline']:.1%} of the time. Models close to that are learning little.")
     gap = results_df["Train Accuracy"] - results_df["Test Accuracy"]
     overfit = gap[gap > 0.15]
     if not overfit.empty:
         st.caption("Large train-vs-test gap (possible overfitting): " + ", ".join(overfit.index))
+
+    # ---- ROC curves
+    st.markdown("#### ROC-AUC Curves")
+    _, mid, _ = st.columns([1, 4, 1])
+    with mid:
+        fig, ax = plt.subplots(figsize=(8, 5.5))
+        for name, (fpr, tpr, score) in curves.items():
+            ax.plot(fpr, tpr, linewidth=2, label=f"{name} (AUC = {score:.3f})")
+        ax.plot([0, 1], [0, 1], "k--", label="Random chance")
+        ax.set_xlabel("False Positive Rate")
+        ax.set_ylabel("True Positive Rate")
+        ax.set_title("Receiver Operating Characteristic (ROC) Curves", fontsize=12)
+        ax.legend(loc="lower right", fontsize=9)
+        clean_axes(ax)
+        plt.tight_layout()
+        show(fig, "**ROC curves.** A curve closer to the top left corner is better. Each line averages "
+                  "the Low, Medium and High curves.")
+
+    # ---- confusion matrices
+    st.markdown("#### Confusion Matrices")
+    st.caption("Rows are actual levels, columns are predicted levels. The diagonal boxes are correct. "
+               "Darker means a larger share of that row.")
+    labels = ["Low", "Medium", "High"]
+    summary_rows = []
+    grid = st.columns(2) + st.columns(2)
+    for holder, (name, cm) in zip(grid, matrices.items()):
+        pct = cm / cm.sum(axis=1, keepdims=True)
+        summary_rows.append({"Model": name, "Correct predictions": f"{np.trace(cm)} of {cm.sum()}",
+                             **{f"{lvl} found": f"{cm[i, i]} of {cm[i].sum()} ({pct[i, i]:.0%})"
+                                for i, lvl in reversed(list(enumerate(labels)))}})
+        with holder:
+            fig, ax = plt.subplots(figsize=(5, 4))
+            ax.imshow(pct, cmap="Blues", vmin=0, vmax=1)
+            ax.set_xticks(range(3), labels)
+            ax.set_yticks(range(3), labels)
+            ax.set_xlabel("Predicted")
+            ax.set_ylabel("Actual")
+            ax.set_title(name, fontsize=12, fontweight="bold")
+            for i in range(3):
+                for j in range(3):
+                    ax.text(j, i, f"{cm[i, j]}\n({pct[i, j]:.0%})", ha="center", va="center",
+                            color="white" if pct[i, j] > 0.5 else "black")
+            plt.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+
+    show_table(pd.DataFrame(summary_rows), "**Summary by priority level**", width="stretch", hide_index=True)
+
+    st.markdown("#### Why These Four Algorithms?")
+    st.info(
+        "**Decision Tree** gives rules that are easy to follow and explain. **Random Forest** combines many trees, "
+        "which usually makes it more stable and shows which indicators matter. **Gaussian Naive Bayes** is a fast, "
+        "simple probability baseline that can work on small datasets. **Support Vector Machine** can draw curved "
+        "boundaries between priority levels."
+    )
 
 # ---------------------------- Feature importance ----------------------------
 with tabs[6]:
@@ -1351,51 +1447,8 @@ with tabs[6]:
     )
     st.caption("Mutual information scores near zero mean a feature carries little information about the priority label.")
 
-# ---------------------------- Confusion matrix ------------------------------
-with tabs[7]:
-    guide('Where each model is right and where it makes mistakes.',
-          'Switch between **Test split** (unseen barangays) and **Cross-validation** (every barangay).')
-    st.markdown("### Confusion Matrix")
-    cm_basis = st.radio("Based on:", ["Test split", "Cross-validation (all barangays)"], horizontal=True, key="cm_basis")
-    is_test = cm_basis == "Test split"
-    matrices = out["cms"] if is_test else out["cms_cv"]
-    st.caption("Accuracy here matches the " + ("Test Accuracy" if is_test else "CV Accuracy (all)")
-               + " column in Model Performance. Rows are actual levels, columns are predicted levels; "
-                 "the diagonal shows correct predictions.")
-
-    labels = ["Low", "Medium", "High"]
-    summary_rows = []
-    grid = st.columns(2) + st.columns(2)
-    for holder, (name, cm) in zip(grid, matrices.items()):
-        acc = np.trace(cm) / cm.sum()
-        found = {lvl: f"{cm[i, i]} of {cm[i].sum()} ({cm[i, i] / cm[i].sum():.0%})" for i, lvl in enumerate(labels)}
-        summary_rows.append({"Model": name, "Accuracy": f"{acc:.3f}",
-                             "Correct predictions": f"{np.trace(cm)} of {cm.sum()}",
-                             "High found": found["High"], "Medium found": found["Medium"],
-                             "Low found": found["Low"]})
-        with holder:
-            fig, ax = plt.subplots(figsize=(5, 4))
-            pct = cm / cm.sum(axis=1, keepdims=True)
-            ax.imshow(pct, cmap="Blues", vmin=0, vmax=1)
-            ax.set_xticks(range(3), labels)
-            ax.set_yticks(range(3), labels)
-            ax.set_xlabel("Predicted priority")
-            ax.set_ylabel("Actual priority")
-            ax.set_title(f"{name}  |  Accuracy {acc:.3f}", fontsize=11)
-            for i in range(3):
-                for j in range(3):
-                    ax.text(j, i, f"{cm[i, j]}\n({pct[i, j]:.0%})", ha="center", va="center",
-                            color="white" if pct[i, j] > 0.5 else "black")
-            plt.tight_layout()
-            show(fig, '**Confusion matrix.** Rows are the actual priority, columns are what the model predicted. The diagonal boxes are correct; all other boxes are mistakes. Darker = larger share of that row.')
-
-    st.markdown("#### Summary by priority level")
-    show_table(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
-    st.write("Percentages in each matrix are shares of the actual level in that row. Check **Low found** as well "
-             "as accuracy: a model can score well overall while missing most Low Priority barangays.")
-
 # ---------------------------- Registry --------------------------------------
-with tabs[8]:
+with tabs[7]:
     guide('A complete list of barangays with their priority and needs, plus their roads.',
           'Filter by municipality or priority, or search a name. Download buttons save the lists as CSV files.')
     st.markdown("### Barangay Priority Registry")
@@ -1521,7 +1574,7 @@ with tabs[8]:
                                file_name="registry_road_data.csv", mime="text/csv")
 
 # ---------------------------- Policy recommendations ------------------------
-with tabs[9]:
+with tabs[8]:
     guide('The main problem of High Priority barangays and the suggested response.',
           'Switch between **Actual** (from the dataset) and **Predicted** (from the model) priority. Suggestions are a guide for planners, not a final decision.')
     st.markdown("### Policy Recommendations & Gap Analysis")
@@ -1585,7 +1638,7 @@ with tabs[9]:
                            file_name="barangay_policy_recommendations.csv", mime="text/csv")
 
 # ---------------------------- Data & preparation ----------------------------
-with tabs[10]:
+with tabs[9]:
     guide('How the data was cleaned and which records need checking.',
           'Read the log and flags, or download the cleaned tables.')
     st.markdown("### Data Preparation Log")
