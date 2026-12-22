@@ -1165,6 +1165,32 @@ with tabs[2]:
         st.markdown(f"#### Need profile: {name}, {town}")
         show_table(profile.style.map(color_level, subset=["Need level"]), width="stretch", hide_index=True)
 
+        st.markdown(f"#### Needs in percentage: {name}, {town}")
+        shares = {"Poverty": rec["Poverty_Pct"], "Unemployment": rec["Unemployment_Pct"],
+                  "Water": rec["Water_Access"], "Internet": rec["Internet_Access"]}
+        meanings = {"Poverty": "of residents are poor", "Unemployment": "of residents are unemployed",
+                    "Water": "have water access", "Internet": "have internet access"}
+
+        def worse_than(k):
+            col, _, higher_is_worse = GAP_SOURCES[k]
+            values, mine = df[col].dropna(), rec[col]
+            if pd.isna(mine):
+                return np.nan
+            return ((values < mine) if higher_is_worse else (values > mine)).mean() * 100
+
+        percent = pd.DataFrame([{
+            "Indicator": label,
+            "Percentage in barangay": f"{shares[k]:.1f}% {meanings[k]}" if k in shares and pd.notna(shares[k]) else "-",
+            "Worse than other barangays": worse_than(k),
+        } for k, label in dims.items()]).sort_values("Worse than other barangays", ascending=False)
+        st.dataframe(
+            percent, width="stretch", hide_index=True,
+            column_config={"Worse than other barangays": st.column_config.ProgressColumn(
+                "Worse than other barangays", format="%.0f%%", min_value=0, max_value=100)})
+        st.caption("A longer bar means a more serious need. For example, 80% means this barangay is worse off "
+                   "than 80% of all barangays on that indicator. Health and school are compared by distance, "
+                   "and disaster risk by its level.")
+
 # ---------------------------- Health & school access ------------------------
 with tabs[3]:
     guide('How far residents are from health facilities and high schools.',
