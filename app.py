@@ -51,7 +51,7 @@ h1, h2, h3 { color: #1e3a8a; }
 </style>
 """, unsafe_allow_html=True)
 
-st.title("Barangay Priority Dashboard v2")
+st.title("Barangay Priority Dashboard")
 st.markdown(
     '<div class="dashboard-subtitle">Classification-Based Techniques for Identifying Priority '
     'Barangays for Community Development &mdash; Agusan del Sur</div>',
@@ -805,7 +805,7 @@ with st.expander("How to use this dashboard (read me first)", expanded=True):
 # Tabs
 # ============================================================================
 tabs = st.tabs([
-    "Overview", "Barangay Profile", "Need Indicators", "Health & School Access", "Road Network",
+    "Overview", "Barangay Profile", "Need Indicators", "Health & School Access", "Road Inventory and Condition",
     "Model Evaluation", "Feature Importance", "Priority Registry",
     "Policy Recommendations", "Data & Preparation",
 ])
@@ -1255,7 +1255,7 @@ with tabs[3]:
 # ---------------------------- Road network ----------------------------------
 with tabs[4]:
     guide(*('The recorded roads with their length, condition and surface type.', 'Which areas have roads that need repair or are still unpaved, which affects access to services and markets.', 'Filter by municipality or road level, or search a road name.'))
-    st.markdown("### Road Network")
+    st.markdown("### Road Inventory and Condition")
     if not has_roads:
         st.info("The uploaded file has no road table, so this tab is empty.")
     else:
